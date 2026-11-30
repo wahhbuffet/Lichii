@@ -387,8 +387,8 @@ bool Fsr4Upscaler::Upscale(const Inputs& in) {
     if (failed.load()) {
         return false;
     }
-    const u32 flags = (in.hdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0u) |
-                      (in.depth_inverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u);
+    const u32 flags = (in.hdr ? static_cast<u32>(FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) : 0u) |
+                      (in.depth_inverted ? static_cast<u32>(FFX_UPSCALE_ENABLE_DEPTH_INVERTED) : 0u);
     const bool new_context = context == nullptr || flags != context_flags ||
                              in.render_size.width != render_extent.width ||
                              in.render_size.height != render_extent.height ||
