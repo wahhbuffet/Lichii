@@ -155,6 +155,7 @@ def main():
             body = f'return (uint64_t){call};'
         if floats:
             flags.append('NVN_DISPATCH_FLOAT_ARGS')
+        flags.append(f'NVN_DISPATCH_REGS({min(ints, 8)}, {min(floats, 8)})')   # (the registers the hook reads: nvn_direct_arg_regs)
         lines.append(f'D({name}, {" | ".join(flags) if flags else "0"}, {{ {body} }})')
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     open(OUT, 'w').write('\n'.join(lines) + '\n')

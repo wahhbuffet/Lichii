@@ -317,6 +317,10 @@ int nvn_direct_float_args(int slot);
 
 #define NVN_DISPATCH_FLOAT_ARGS 1
 #define NVN_DISPATCH_FLOAT_RETURN 2
+/// The x and v registers a function takes (at most 8 each; the rest come from the stack).
+#define NVN_DISPATCH_REGS(nx, nv) ((nx) << 4 | (nv) << 8)
+/// How many of x0-x7 and v0-v7 the slot's function reads: the hook reads only those (8 and 8 for a slot without a dispatch entry).
+void nvn_direct_arg_regs(int slot, int* nx, int* nv);
 
 /// Runs an implemented slot's function with the guest's x0-x7 and v0-v7 (low 64 bits) as its
 /// arguments, and the guest's stack at sp for the arguments past them; returns x0, and v0 through

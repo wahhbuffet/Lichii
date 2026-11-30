@@ -62,6 +62,8 @@ namespace Core::NvnHook {
 /// host inside a halted NVN call return, so the kernel can suspend them. Before the cores are
 /// suspended (System::Pause, ShutdownMainProcess). Nothing otherwise.
 void StopDirect();
+/// DM_NVN_FTRACE: the calling thread is guest core `core`'s host thread (CpuManager::RunThread), whose CPU cycles each [ftrace] line reads.
+void RegisterGuestCoreThread(std::size_t core);
 
 /// Decides the boot's renderer (Choice) and, in direct mode, finds the NVN driver's
 /// exports in the application's modules (after they are loaded). Logs the decision.

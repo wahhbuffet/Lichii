@@ -263,6 +263,11 @@ int nvn_direct_float_args(int slot) {
     return g_slot[slot].d && (g_slot[slot].d->flags & (NVN_DISPATCH_FLOAT_ARGS | NVN_DISPATCH_FLOAT_RETURN));
 }
 
+void nvn_direct_arg_regs(int slot, int* nx, int* nv) {
+    if (!g_slot[slot].d || g_slot[slot].d == &g_empty) { *nx = *nv = 8; return; }
+    *nx = g_slot[slot].d->flags >> 4 & 15; *nv = g_slot[slot].d->flags >> 8 & 15;
+}
+
 int nvn_direct_call_blocks(int slot, const uint64_t x[8]) {
     const char* const name = nvn_direct_name(slot);
     if (!strcmp(name, "nvnSyncWait")) {

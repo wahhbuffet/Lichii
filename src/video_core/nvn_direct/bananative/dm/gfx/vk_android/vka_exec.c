@@ -35,7 +35,7 @@ static double ms_now(void) { return (now_ns() % 1000000000000ull) / 1e6; }
 #define RC_PEND 64
 static uint64_t g_samples;   // (rc_counter / OP_RESET_COUNTER, the replay thread; post_run adds what the queries measured)
 static _Atomic uint64_t g_oq_why[6], g_oq_multi;   // fall-back reasons: 1 no pass opened in the interval, 2 (unused now: a pass end no longer loses the interval), 3 pool full, 4 result unavailable, 5 over 16 segments; intervals measured over several passes
-static _Atomic uint64_t g_oq_meas, g_oq_fell, g_oq_hid;   // DM_VK_OCCL: intervals measured / fallen back to visible / measured 0 (mtl_set_frame stats)
+static _Atomic uint64_t g_oq_meas, g_oq_fell, g_oq_hid, g_oq_held;   // DM_VK_OCCL: intervals measured / fallen back to visible / measured 0 (mtl_set_frame stats)
 static uint64_t g_rc_ts[RC_PEND]; static int g_nrc_ts;   // timestamp reports replayed in this submission (their counter field reads 0 once written)
 
 int vka_origin_ll(void) { return __atomic_load_n(&g_origin_ll, __ATOMIC_RELAXED); }
@@ -119,6 +119,7 @@ void mtl_set_frame(uint64_t f) {
           { void vka_xb_stats(char *b, size_t n, double frames); char xq[700]; vka_xb_stats(xq, sizeof xq, n); if (xq[0]) VLOG("%s", xq); }   // Lichii: DM_VK_XP_UB_BAR / DM_VK_XP_SB_BAR
           { void vka_drv_memo_stats(char *b, size_t n); vka_drv_memo_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb); }
           { void vka_rt_stats(char *b, size_t n, double frames); vka_rt_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb); } }
+        { static uint64_t hd0; const uint64_t hd = atomic_load(&g_oq_held); if (hd != hd0) VLOG("occlusion hold (DM_VK_OCCL_HOLD=%d): %llu zero results read visible (last 300 frames)", (int)VKA_ENV("DM_VK_OCCL_HOLD", 1), (unsigned long long)(hd - hd0)); hd0 = hd; }
         { static uint64_t m0, fb0, h0, w0[6], mu0; uint64_t w[6], mu = atomic_load(&g_oq_multi); for (int i = 1; i < 6; i++) w[i] = atomic_load(&g_oq_why[i]); uint64_t m = atomic_load(&g_oq_meas), fb = atomic_load(&g_oq_fell), h = atomic_load(&g_oq_hid);
           if (m + fb) VLOG("occlusion queries (DM_VK_OCCL): %llu measured, %llu fell back to visible, %llu reported hidden (last 300 frames; %llu / %llu / %llu in all)", (unsigned long long)(m - m0), (unsigned long long)(fb - fb0), (unsigned long long)(h - h0), (unsigned long long)m, (unsigned long long)fb, (unsigned long long)h);
           if (m + fb) VLOG("occlusion fall backs (last 300 frames): %llu no pass open at the report, %llu pass ended mid-interval, %llu pool full, %llu result unavailable, %llu over 16 segments, %llu other; %llu measured over several passes", (unsigned long long)(w[1] - w0[1]), (unsigned long long)(w[2] - w0[2]), (unsigned long long)(w[3] - w0[3]), (unsigned long long)(w[4] - w0[4]), (unsigned long long)(w[5] - w0[5]), (unsigned long long)((fb - fb0) - (w[1] - w0[1]) - (w[2] - w0[2]) - (w[3] - w0[3]) - (w[4] - w0[4]) - (w[5] - w0[5])), (unsigned long long)(mu - mu0));
@@ -160,6 +161,18 @@ static void post(pop o) {
 // not counted: a fall back), as does a ResetCounter. Once the submission's fence completes post_run reads the results (host, vkGetQueryPoolResults) and rewrites each report's
 // counter as the report before it plus the measured samples (an interval not measured adds 2^16: visible). Until then the replay's growing value (rc_counter) is in memory
 enum { OQ = 256 };   // queries per submission slot
+// Lichii: DM_VK_OCCL_HOLD=n (live, default 1): a report reads hidden only after n measurements of 0 in a row at its address (the game's query object); until then it reads
+// visible (held). 1 = every 0 reads hidden. (2 did not stop the lobby's one-frame black flashes: occl_eye2.) Keyed by address in a table of the completion thread
+// (post_run, single-threaded): a collision or eviction restarts that address's count, which only holds more
+enum { OQH = 8192 };
+static struct { uint64_t addr; uint32_t zeros; } g_oqh[OQH];
+static int occl_hold(uint64_t addr, int hidden) {   // 1: report it hidden
+    const int n = VKA_ENV("DM_VK_OCCL_HOLD", 1);
+    uint64_t h = addr * 0x9E3779B97F4A7C15ull; typeof(g_oqh[0]) *e = &g_oqh[(h >> 51) % OQH];
+    if (e->addr != addr) { e->addr = addr; e->zeros = 0; }
+    e->zeros = hidden ? e->zeros + 1 : 0;
+    return hidden && (int)e->zeros >= n;
+}
 static VkQueryPool g_oqp; static PFN_vkGetQueryPoolResults g_oq_get; static PFN_vkCmdResetQueryPool g_oq_reset; static PFN_vkCmdBeginQuery g_oq_begin; static PFN_vkCmdEndQuery g_oq_end;
 static int g_oq_first = -1, g_oq_nseg;   // the interval's segment queries (one a pass it spans: consecutive indexes, as only one interval is live)
 enum { OQ_SEG = 16 };
@@ -267,6 +280,10 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
                     ok = g_oq_get(V.dev, g_oqp, ops[i].v - 1, (uint32_t)ns, sizeof b, b, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) >= 0;
                     for (int j = 0; ok && j < ns; j++) { if (!b[2 * j + 1]) ok = 0; else sum += b[2 * j]; }
                 }
+                // DM_VK_OCCL_BINARY=1 (live, default 1): a measured interval reads 0 or 65536 (as unmeasured: visible), never its count. Duskbloods weighs the counts (its ground fog
+                // thinned and objects flickered with real counts, also with the hold), so only the culling's zero / non-zero is passed on
+                if (ok && sum == 0 && !occl_hold(ops[i].addr, 1)) { sum = 65536; atomic_fetch_add(&g_oq_held, 1); }   // (held: visible)
+                else if (ok && sum) { (void)occl_hold(ops[i].addr, 0); if (VKA_ENV("DM_VK_OCCL_BINARY", 1)) sum = 65536; }
                 val = oprev + (ok ? sum : 65536);
                 if (ok) { osum += sum; atomic_fetch_add(&g_oq_meas, 1); if (ns > 1) atomic_fetch_add(&g_oq_multi, 1); if (!sum) atomic_fetch_add(&g_oq_hid, 1); }
                 else { atomic_fetch_add(&g_oq_fell, 1); if (ops[i].v) atomic_fetch_add(&g_oq_why[4], 1); else if (ops[i].type >= 1 && ops[i].type <= 5) atomic_fetch_add(&g_oq_why[ops[i].type], 1); }

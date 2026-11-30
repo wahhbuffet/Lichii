@@ -29,6 +29,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <intrin.h>
 #endif
 #include <utility>
 #include <vector>
@@ -492,11 +493,16 @@ void AliasRelease(void* context, void* region) {
 #endif
 
 /// The guest's x0-x7 and the low halves of v0-v7.
-void ReadArguments(Dynarmic::A64::Jit& jit, std::array<u64, 8>& x, std::array<u64, 8>& v) {
-    for (size_t i = 0; i < 8; ++i) {
-        x[i] = jit.GetRegister(i);
-        v[i] = jit.GetVector(i)[0];
-    }
+/// DM_NVN_ARGS_ALL=1 (live, read every present; default off): read all of x0-x7 and v0-v7 for every NVN call, as before
+/// nvn_direct_arg_regs (A/B of the cost: ~181k calls a frame, each register a call into the JIT).
+std::atomic<bool> g_args_all{};
+extern "C" int vka_env_str(const char* key, char* out, size_t n);
+
+/// The guest's argument registers an NVN function takes (nx of x0-x7, nv of v0-v7); the rest stay 0.
+void ReadArguments(Dynarmic::A64::Jit& jit, std::array<u64, 8>& x, std::array<u64, 8>& v, int nx, int nv) {
+    if (g_args_all.load(std::memory_order_relaxed)) nx = nv = 8;
+    for (int i = 0; i < nx; ++i) x[i] = jit.GetRegister(i);
+    for (int i = 0; i < nv; ++i) v[i] = jit.GetVector(i)[0];
 }
 
 /// The slot of a call that halted the JIT (HaltedCallSvc), on the host thread that runs it: the
@@ -629,6 +635,9 @@ GameWait g_game_wait;
 /// DM_NVN_CALLDIFF=1 (default off, needs DM_VK_PRESENT_STATS=1): NVN calls counted per slot, so a [longframe] line names the
 /// functions whose call counts differ from the present before.
 const bool g_calldiff = [] { const char* e = std::getenv("DM_NVN_CALLDIFF"); return e && *e == '1'; }();
+/// DM_NVN_FTRACE=1 (default off): one [ftrace] line every present: its interval, the present path's fill / composite / pacing waits (a few clock
+/// reads a present, unlike DM_NVN_GAMEWAIT's per call) and, with EDEN_NX2_GUEST_THREAD_STATS=1, the guest threads' times (worktrace_corr.py).
+const bool g_ftrace = [] { const char* e = std::getenv("DM_NVN_FTRACE"); return e && *e == '1'; }();
 std::array<std::atomic<u32>, MaxSlots> g_calldiff_n{};
 std::array<std::atomic<u64>, MaxSlots> g_calldiff_halt_ns{}; ///< RunHaltedCall's wall ns per slot (the present's own PresentDirect left out)
 std::atomic<u64> g_calldiff_present_ns{}; ///< PresentDirect's
@@ -748,8 +757,10 @@ bool DirectEntry(State& state, u64 pc, Dynarmic::A64::Jit& jit, Core::Memory::Me
         t_halted_lr = lr;
         return true;
     }
-    std::array<u64, 8> x, v;
-    ReadArguments(jit, x, v);
+    std::array<u64, 8> x{}, v{};
+    int nx, nv;
+    nvn_direct_arg_regs(target.front, &nx, &nv);
+    ReadArguments(jit, x, v, nx, nv);
     u64 v0 = 0;
     const u64 t0 = g_game_wait.on ? GameWait::Now() : 0;
     const u64 result = nvn_direct_call(target.front, x.data(), v.data(), jit.GetSP(), lr, &v0);
@@ -777,6 +788,20 @@ bool DirectMode() {
 u64 DirectProgramId() {
     const State* const state = Get();
     return state != nullptr ? state->program_id : 0;
+}
+
+#ifdef _WIN32
+std::array<std::atomic<HANDLE>, 8> g_core_host_threads{}; // DM_NVN_FTRACE: guest cores' host threads
+#endif
+void RegisterGuestCoreThread(std::size_t core) {
+#ifdef _WIN32
+    HANDLE h{};
+    if (core < g_core_host_threads.size() &&
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0))
+        g_core_host_threads[core].store(h);
+#else
+    (void)core;
+#endif
 }
 
 void StopDirect() {
@@ -1153,6 +1178,26 @@ struct ShowStats {
         }
 #endif
         if (g_calldiff && Kernel::Nx2ThreadStats::g_enabled) Kernel::Nx2ThreadStats::FrameDelta();
+        std::string host_cpu; // the guest cores' host threads: ms of CPU (cycles over the TSC's rate this present) each
+#ifdef _WIN32
+        if (g_ftrace) {
+            static std::array<u64, 8> cyc_prev{}; static u64 tsc_prev{};
+            const u64 tsc = __rdtsc();
+            const double ms_total = std::chrono::duration<double, std::milli>(now - last).count();
+            for (size_t c = 0; c < 6; ++c) {
+                ULONG64 cyc = 0;
+                if (HANDLE h = g_core_host_threads[c].load(); h && QueryThreadCycleTime(h, &cyc)) {
+                    if (tsc_prev && tsc > tsc_prev) host_cpu += fmt::format(" c{} {:.2f}", c, double(cyc - cyc_prev[c]) / double(tsc - tsc_prev) * ms_total);
+                    cyc_prev[c] = cyc;
+                }
+            }
+            tsc_prev = tsc;
+        }
+#endif
+        if (g_ftrace && last.time_since_epoch().count())
+            LOG_INFO(Core, "[ftrace] {} {:.2f} fill {:.2f} composite {:.2f} pace {:.2f} pf {} host cpu{}{}", idx, std::chrono::duration<double, std::milli>(now - last).count(),
+                     (cur[1] - prev[1]) / 1e6, (cur[2] - prev[2]) / 1e6, (cur[3] - prev[3]) / 1e6, pf - p_pf, host_cpu,
+                     Kernel::Nx2ThreadStats::g_enabled ? "; " + Kernel::Nx2ThreadStats::FrameDelta() : std::string{});
         std::copy(cur, cur + 4, prev); p_pf = pf;
         last = now;
     }
@@ -1231,6 +1276,7 @@ void LogStubCensus(State& state, u64 present) {
 /// HDR-change check.
 void PresentDirect(Core::System& system, State& state) {
     Service::Nx2NotifyHdrChange(system.Kernel());
+    { char b[8]; g_args_all.store(vka_env_str("DM_NVN_ARGS_ALL", b, sizeof b) && b[0] == '1', std::memory_order_relaxed); }
     if (!state.present) {
         state.present.emplace(system);
     }
@@ -1244,17 +1290,17 @@ void PresentDirect(Core::System& system, State& state) {
         state.latest_frame = own;
     }
     nvn_direct_frame frame{};
-    u64 t = g_game_wait.on ? GameWait::Now() : 0;
+    u64 t = g_game_wait.on || g_ftrace ? GameWait::Now() : 0;
     const bool acquired = nvn_direct_present_take(&frame) != 0;
     // Lichii: DM_NVN_PRESENT_PACE_FIRST=1 (default off): with DM_VK_PRESENT_LAG the frame shown is the one before, and its composite was requested here at the call of present N,
     // when the game's CPU time of frame N (variable) decides which vblank shows it, so the shown cadence follows that jitter although the pacer's deadlines are even. 1 requests
     // it after PaceToVblank (the deadline, even by construction), so a frame is shown at the vblank after its present's pacing slot.
     static const bool pace_first = [] { const char* e = std::getenv("DM_NVN_PRESENT_PACE_FIRST"); return e && *e == '1'; }();
-    static const bool stats_on = [] { const char* e = std::getenv("DM_VK_PRESENT_STATS"); return (e && *e == '1') || g_game_wait.on; }();
+    static const bool stats_on = [] { const char* e = std::getenv("DM_VK_PRESENT_STATS"); return (e && *e == '1') || g_game_wait.on || g_ftrace; }();
     static ShowStats stats;
     std::vector<Tegra::FramebufferConfig> layers;
     auto lap = [&t](u64& into) {
-        if (g_game_wait.on) {
+        if (g_game_wait.on || g_ftrace) {
             const u64 now = GameWait::Now();
             into += now - t;
             t = now;
