@@ -96,7 +96,21 @@ void vka_dlss_eval(VkCommandBuffer cb, const p_dlss *c) {
             zv = vka_view(z, zf.view, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, zl, 1, zz, 1, NULL);
         } else VRED_ONCE("DLSS evaluation: motion vectors (%#x) or depth (%#x) not usable by FSR 3: the spatial upscale stands in", c->motion->d.format, c->depth->d.format);
         const float ms[2] = {c->mv_scale[0] * (m && m->scaled ? js : 1.0f), c->mv_scale[1] * (m && m->scaled ? js : 1.0f)};
-        VkImageView fv = mv && zv ? vka_fsr3_eval(cb, sv, zv, mv, rw, rh, uw, uh, jit, ms, c->reset) : VK_NULL_HANDLE;
+        // Lichii: NVIDIA DLSS or AMD FSR 4 first (the host's, vka_host_upscale), FSR 3.1 when neither runs. DM_VK_HOST_UPSCALE (live): bit 0 DLSS, bit 1 FSR 4; 0 = FSR 3.1 only
+        VkImageView fv = VK_NULL_HANDLE; const char *up = "FSR 3.1"; const int allow = VKA_ENV("DM_VK_HOST_UPSCALE", 3);
+        if (mv && zv && allow) {
+            const nvn_direct_upscale_desc ud = {
+                {s->img, sv, sf.view, sl, sz, (uint32_t)sw, (uint32_t)sh},
+                {z->img, zv, zf.view, zl, zz, z->w >> zl ? z->w >> zl : 1, z->h >> zl ? z->h >> zl : 1},
+                {m->img, mv, mf.view, ml, mz, m->w >> ml ? m->w >> ml : 1, m->h >> ml ? m->h >> ml : 1},
+                rw, rh, uw, uh, {jit[0], jit[1]}, {ms[0], ms[1]}, c->reset, allow};
+            vka_enc_sync();   // the host records into cb directly: the encoder thread (vka_enc.c) must have made every call before, and makes none during it
+            fv = vka_host_upscale(cb, &ud, &up);
+            vka_dyn_invalidate();   // (its pipelines, descriptors and push constants replaced the replay's)
+        }
+        if (!fv && mv && zv) { up = "FSR 3.1"; fv = vka_fsr3_eval(cb, sv, zv, mv, rw, rh, uw, uh, jit, ms, c->reset); }
+        static const char *last_up;
+        if (fv && up != last_up) { last_up = up; VLOG("DLSS evaluation: upscaled by %s, %ux%u → %ux%u", up, rw, rh, uw, uh); }
         if (fv) { sv = fv; fsr = 1; sw = (int32_t)uw; sh = (int32_t)uh; ix0 = iy0 = 0; ix1 = (int32_t)uw; iy1 = (int32_t)uh; jit[0] = jit[1] = 0; }
     }
     else if (!fsr) VRED_ONCE("DLSS evaluation without FSR 3: input view %d, output view %d, sampled %d, motion %d, depth %d, input base %d,%d, motion base %d,%d, depth base %d,%d",

@@ -155,7 +155,7 @@ static void post(pop o) {
     g_post[g_npost++] = o;
 }
 
-// Lichii: DM_VK_OCCL (live, default 0): real samples-passed results. Each SAMPLES_PASSED report ends the occlusion query begun at the report before it (the GPU's counter is
+// Lichii: DM_VK_OCCL (live, default 1 since 2026-11-30: no flicker seen by eye on one queue, runs dlss_occl_direct1 / dlss_occl_play1; 0 = every query reads visible): real samples-passed results. Each SAMPLES_PASSED report ends the occlusion query begun at the report before it (the GPU's counter is
 // cumulative and the game takes the difference of two reports, so the interval between consecutive reports is what counts) and begins the next one, when a render pass is
 // open. A query must end in the render pass it began in: vka_rp_end calls vka_occl_pass_end, which ends it and loses that interval (the draws after the pass reopens are
 // not counted: a fall back), as does a ResetCounter. Once the submission's fence completes post_run reads the results (host, vkGetQueryPoolResults) and rewrites each report's
@@ -189,7 +189,7 @@ static int occl_init(void) {
     st = 1; VLOG("occlusion queries (DM_VK_OCCL): on"); return 1;
 }
 static void occl_sub_begin(VkCommandBuffer cb, unsigned k) {   // after vkBeginCommandBuffer, outside a render pass
-    g_oq_on = VKA_ENV("DM_VK_OCCL", 0) && occl_init(); g_oq_n = 0; g_oq_open = -1; g_oq_prev = 0; g_oq_pend = 0; g_oq_lost = 0; g_oq_first = -1; g_oq_nseg = 0; g_oq_base = (int)k * OQ;
+    g_oq_on = VKA_ENV("DM_VK_OCCL", 1) && occl_init(); g_oq_n = 0; g_oq_open = -1; g_oq_prev = 0; g_oq_pend = 0; g_oq_lost = 0; g_oq_first = -1; g_oq_nseg = 0; g_oq_base = (int)k * OQ;
     if (g_oq_on) g_oq_reset(cb, g_oqp, (uint32_t)g_oq_base, OQ);
 }
 typedef struct { VkCommandBuffer cb; uint32_t q; int end; } oq_arg;
@@ -943,7 +943,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     g_cpb[to_tex ? 3 : 4][0]++; g_cpb[to_tex ? 3 : 4][1] += span;
     if (to_tex) { vk.vkCmdCopyBufferToImage(g_cb, bounce ? s.buf : b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg); vka_img_written(im); }
     else {
-        vka_tex_gw_opaque(c->src, span);
+        vka_tex_gw_opaque(c->src, span, 2, 0);
         vk.vkCmdCopyImageToBuffer(g_cb, im->img, VK_IMAGE_LAYOUT_GENERAL, bounce ? s.buf : b, 1, &rg);
         if (bounce) {
             vka_barrier(g_cb);

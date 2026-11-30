@@ -240,6 +240,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_fsr3_upscaler.h
     renderer_vulkan/vk_fsr4_upscaler.cpp
     renderer_vulkan/vk_fsr4_upscaler.h
+    renderer_vulkan/vk_upscale_recorder.h
     vulkan_common/descriptor_limits.h
     vulkan_common/ffx_files.h
     vulkan_common/ffx_runtime.cpp
@@ -268,6 +269,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_master_semaphore.h
     renderer_vulkan/vk_nvn_direct_astc.cpp
     renderer_vulkan/vk_nvn_direct_astc.h
+    renderer_vulkan/vk_nvn_direct_upscale.cpp
+    renderer_vulkan/vk_nvn_direct_upscale.h
     renderer_vulkan/vk_nvn_direct_precache.cpp
     renderer_vulkan/vk_nvn_direct_shaders.cpp
     renderer_vulkan/vk_nvn_direct_shaders.h

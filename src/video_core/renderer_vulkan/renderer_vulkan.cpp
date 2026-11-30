@@ -515,7 +515,8 @@ namespace {
 /// submission of the replay holds the scheduler's submit lock. Returns whether the replay is up.
 bool AdoptNvnDirect(const vk::InstanceDispatch& dld, VkInstance instance, const Device& device,
                     Scheduler& scheduler, NvnDirectAstc* astc, NvnDirectShaders& shaders,
-                    NvnDirectMemory& memory_source, VideoCore::ShaderNotify& shader_notify) {
+                    NvnDirectMemory& memory_source, VideoCore::ShaderNotify& shader_notify,
+                    NvnDirectUpscale& upscale) {
     std::vector<const char*> extensions;
     for (const std::string& name : device.GetLoadedExtensions()) {
         extensions.push_back(name.c_str());
@@ -588,6 +589,8 @@ bool AdoptNvnDirect(const vk::InstanceDispatch& dld, VkInstance instance, const 
             return composite_scheduler.IsFree(tick);
         },
         .tick_context = &scheduler,
+        .upscale = &NvnDirectUpscale::Upscale,
+        .upscale_context = &upscale,
     };
     for (size_t index = 0; index < queues.size(); ++index) {
         adopted.queues[index] = queues[(index + 1) % queues.size()];
@@ -791,9 +794,10 @@ try
         const PipelineCache& pipeline_cache = rasterizer.GetPipelineCache();
         nvn_direct_shaders.emplace(device, pipeline_cache.GetProfile(), pipeline_cache.GetHostInfo());
         nvn_direct_memory.reset(new NvnDirectMemory{&device, NvmlProcessMemory{device}});
+        nvn_direct_upscale.emplace(device, scheduler, memory_allocator);
         if (!AdoptNvnDirect(dld, *instance, device, scheduler,
                             nvn_direct_astc ? &*nvn_direct_astc : nullptr, *nvn_direct_shaders,
-                            *nvn_direct_memory, gpu_.ShaderNotify())) {
+                            *nvn_direct_memory, gpu_.ShaderNotify(), *nvn_direct_upscale)) {
             throw std::runtime_error{"NVN direct replay rejected the Vulkan device"};
         }
         NvnDirectShaders::InvalidatePrecacheIfCacheLost(Core::NvnHook::DirectProgramId());

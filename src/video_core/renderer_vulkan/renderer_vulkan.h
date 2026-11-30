@@ -19,6 +19,7 @@
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
 #include "video_core/renderer_vulkan/vk_nvn_direct_astc.h"
 #include "video_core/renderer_vulkan/vk_nvn_direct_shaders.h"
+#include "video_core/renderer_vulkan/vk_nvn_direct_upscale.h"
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -157,6 +158,7 @@ private:
     std::optional<NvnDirectAstc> nvn_direct_astc; ///< The replay's ASTC decode (NVN2 direct mode).
     std::optional<NvnDirectShaders> nvn_direct_shaders; ///< The replay's shader recompiler.
     std::unique_ptr<NvnDirectMemory> nvn_direct_memory; ///< The replay's memory figures.
+    std::optional<NvnDirectUpscale> nvn_direct_upscale; ///< The replay's DLSS / FSR 4.
     std::jthread vram_trace;
 #endif
 

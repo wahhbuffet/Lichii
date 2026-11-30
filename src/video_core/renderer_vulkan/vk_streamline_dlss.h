@@ -14,6 +14,7 @@
 #include "common/common_types.h"
 #include "common/settings_enums.h"
 #include "video_core/dlss_mode.h"
+#include "video_core/renderer_vulkan/vk_upscale_recorder.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace VideoCore {
@@ -69,7 +70,8 @@ public:
 
     /// Throws vk::Exception when Streamline has no DLSS for this device.
     explicit StreamlineDlssUpscaler(const Device& device, Scheduler& scheduler,
-                                    MemoryAllocator& memory_allocator);
+                                    MemoryAllocator& memory_allocator,
+                                    UpscaleRecorder* recorder = nullptr);
     ~StreamlineDlssUpscaler();
 
     /// Records one evaluation into the output image (RGBA16F at the upscale size, GENERAL
@@ -101,6 +103,11 @@ public:
     }
 
 private:
+    /// Lichii's scheduler, or the recorder given at construction (NVN2 direct mode).
+    void RecordOutside(std::function<void(vk::CommandBuffer)> command);
+    void FinishRecorded();
+    void InvalidateRecorded();
+
     void CreateOutput(VkExtent2D upscale_size);
     /// Render-sized copies of the inputs at 0,0 (dlss_tight), made when the size or a format
     /// changes.
@@ -115,6 +122,7 @@ private:
     const Device& device;
     Scheduler& scheduler;
     MemoryAllocator& memory_allocator;
+    UpscaleRecorder* recorder;
     void* set_options{}; ///< slDLSSSetOptions
     void* get_state{};   ///< slDLSSGetState
     void* get_optimal_settings{};

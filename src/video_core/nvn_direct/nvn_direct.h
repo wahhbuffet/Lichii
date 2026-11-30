@@ -99,6 +99,11 @@ enum {
     NVN_DIRECT_UNSUPPORTED_ARRAY,          ///< an array of constant buffers, images or image buffers
     NVN_DIRECT_UNSUPPORTED_BYTE_ADDRESSED, ///< an image addressed in bytes
 };
+typedef struct nvn_direct_write_extent {   // Lichii: Shader::StorageWriteExtent's fields
+    uint8_t bounded, guarded;
+    uint32_t const_end, guard_const;
+    uint32_t local_stride[3], group_stride[3], guard_local_stride[3], guard_group_stride[3];
+} nvn_direct_write_extent;
 typedef struct nvn_direct_shader_desc {
     uint8_t kind;              ///< NVN_DIRECT_DESC_*
     uint8_t vk_type;           ///< VkDescriptorType
@@ -117,7 +122,13 @@ typedef struct nvn_direct_shader_desc {
     /// A texture or image read from the pools by the handle the shader computes (NVN_DIRECT_POOL_SET):
     /// its binding in the stage's range stays unused
     uint8_t pool;
+    /// Lichii: a written storage buffer's reach past its pointer (Shader::StorageWriteExtent, as the normal renderer's
+    /// buffer cache uses it for a dispatch: nvn_direct_resolve_write_extent); bounded 0 = the whole binding
+    nvn_direct_write_extent write_extent;
 } nvn_direct_shader_desc;
+/// Lichii: the bytes a dispatch's stores can reach past the storage buffer's pointer (block: the workgroup size; grid NULL: an
+/// indirect dispatch), UINT64_MAX when not known (vk_nvn_direct_shaders.cpp, Shader::ResolveStorageWriteExtent)
+uint64_t nvn_direct_resolve_write_extent(const nvn_direct_write_extent* extent, const uint32_t block[3], const uint32_t* grid);
 
 /// A translated stage. Everything is allocated by the translator and given back with shader_free.
 typedef struct nvn_direct_shader {
@@ -133,6 +144,26 @@ typedef struct nvn_direct_shader {
     uint32_t uses_render_area; ///< graphics: reads the render area (NVN_DIRECT_RENDER_AREA_OFFSET)
     char error[256];           ///< why it was not translated
 } nvn_direct_shader;
+
+/// An image OP_DLSS reads: one level and layer of it, whose top left render_w x render_h the
+/// evaluation reads (nvn_direct_upscale_desc).
+typedef struct nvn_direct_upscale_image {
+    VkImage image;
+    VkImageView view; ///< 2D view of the level and layer
+    VkFormat format;  ///< the view's
+    uint32_t level, layer;
+    uint32_t width, height; ///< the level's size
+} nvn_direct_upscale_image;
+
+/// One OP_DLSS evaluation for nvn_direct_device::upscale. Every image is in GENERAL.
+typedef struct nvn_direct_upscale_desc {
+    nvn_direct_upscale_image color, depth, motion;
+    uint32_t render_w, render_h, upscale_w, upscale_h;
+    float jitter[2];   ///< the sample offset, in render pixels
+    float mv_scale[2]; ///< turns a motion vector into render pixels
+    int reset;         ///< history reset
+    int allow;         ///< bit 0: NVIDIA DLSS, bit 1: AMD FSR 4
+} nvn_direct_upscale_desc;
 
 /// Lichii's Vulkan device as the replay adopts it (vka_dev.c makes none of its own).
 typedef struct nvn_direct_device {
@@ -203,6 +234,13 @@ typedef struct nvn_direct_device {
     /// after a GPU hang when it stays unknown for the hang time. NULL: done.
     int (*tick_done)(void* context, uint64_t tick);
     void* tick_context;
+    /// Records OP_DLSS with Lichii's NVIDIA DLSS (Streamline) or AMD FSR 4 into cmdbuf: the
+    /// output, RGBA16F at the upscale size in GENERAL and ready to be sampled by a fragment shader,
+    /// and in *name which one ran; VK_NULL_HANDLE when neither ran (the replay uses FSR 3.1).
+    /// Waits for the device under the queue lock when it remakes its images. NULL: neither.
+    VkImageView (*upscale)(void* context, VkCommandBuffer cmdbuf, const nvn_direct_upscale_desc* desc,
+                           const char** name);
+    void* upscale_context;
 } nvn_direct_device;
 
 /// The push constants of a translated stage that Lichii's RescalingPass changed

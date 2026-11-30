@@ -786,7 +786,12 @@ static vc_ext *g_vfree; static int g_nvfree, g_cvfree;
 static struct { VkDeviceSize off, len; uint64_t fence; } g_vlate[VC_LATE]; static int g_nvlate;
 // GPU writes: per 64 KiB of a buffer (hashed: a collision costs a copy or a guest-RAM bind, never a stale one), the newest write's generation and fence (UINT64_MAX: in
 // the submission being recorded, given its fence at the commit); writes over more than 64 MiB go to g_vgw_all
-static struct { uint64_t gen, fence; } g_vgw[VC_GWR], g_vgw_all;
+static struct { uint64_t gen, fence, key; } g_vgw[VC_GWR], g_vgw_all;   // key: the last writer's buffer + region (burst counters: a hit by another key may be a hash collision)
+// Lichii, burst counters (2026-11-30, the sub-20 fps collapse): vgw_all marks by cause (not placed, 4 GiB or more, list full); pending-write refusals by what matched (the all
+// mark, a slot this range's own region last wrote, a slot another buffer/region last wrote); cooldowns started (pending write, refresh); shared serving: a container refused
+// while the stream's own bytes had no pending write, a container in cooldown; pending write calls and bytes
+static uint64_t g_vb_all[3], g_vb_trig[3], g_vb_cool[2], g_vb_sh_refused, g_vb_sh_clean, g_vb_sh_cooled, g_vb_pend, g_vb_pend_bytes; static int g_vgw_why;
+static uint64_t g_vgw_f, g_vb_gwr[3], g_vb_gwr_bytes; static int g_vc_prebar;   // vgw_state's latest fence; DM_VK_VB_GW_REFRESH: refreshed, pending in this submission, over budget
 static uint32_t *g_vgw_cur; static int g_nvgw_cur, g_cvgw_cur; static int g_vgw_all_cur;
 static struct { uint64_t a, n, fence; } g_vgw_done[1024]; static int g_nvgw_done, g_vgw_done_lost;   // done writes reported under the image table's lock (gml_poll), marked at the next bind
 uint64_t nvn_sparse_gen(void); int nvn_vpool_phys(uint64_t a, uint64_t n, const uint8_t **phys);   // hle_nvn.c
@@ -875,14 +880,14 @@ static void vgw_set(uint64_t *gen, uint64_t *fence, uint64_t f) {   // a slot (o
 static void vgw_all(uint64_t f) { if (f == UINT64_MAX && g_vgw_all.fence != UINT64_MAX) g_vgw_all_cur = 1; vgw_set(&g_vgw_all.gen, &g_vgw_all.fence, f); }
 static void vgw_mark(VkBuffer b, VkDeviceSize off, uint64_t n, uint64_t f) {
     uint64_t r0 = off >> VC_GWR_SHIFT, r1 = (off + n - 1) >> VC_GWR_SHIFT;
-    if (r1 - r0 >= VC_GWR) { vgw_all(f); return; }   // (4 GiB and more: every range)
+    if (r1 - r0 >= VC_GWR) { g_vb_all[1]++; vgw_all(f); return; }   // (4 GiB and more: every range)
     for (uint64_t r = r0; r <= r1; r++) {
         uint32_t s = vgw_slot(b, r);
         if (f == UINT64_MAX && g_vgw[s].fence != UINT64_MAX) {   // its fence comes at the commit
-            if (g_nvgw_cur == g_cvgw_cur) { uint32_t *p = realloc(g_vgw_cur, (size_t)(g_cvgw_cur ? 2 * g_cvgw_cur : 1024) * sizeof *p); if (!p) { vgw_all(f); return; } g_vgw_cur = p; g_cvgw_cur = g_cvgw_cur ? 2 * g_cvgw_cur : 1024; }
+            if (g_nvgw_cur == g_cvgw_cur) { uint32_t *p = realloc(g_vgw_cur, (size_t)(g_cvgw_cur ? 2 * g_cvgw_cur : 1024) * sizeof *p); if (!p) { g_vb_all[2]++; vgw_all(f); return; } g_vgw_cur = p; g_cvgw_cur = g_cvgw_cur ? 2 * g_cvgw_cur : 1024; }
             g_vgw_cur[g_nvgw_cur++] = s;
         }
-        vgw_set(&g_vgw[s].gen, &g_vgw[s].fence, f);
+        vgw_set(&g_vgw[s].gen, &g_vgw[s].fence, f); g_vgw[s].key = (uint64_t)(uintptr_t)b ^ r * 0x9E3779B97F4A7C15ull;
     }
 }
 static void mir_gw(VkBuffer b, VkDeviceSize o, uint64_t n, uint64_t f);   // DM_VK_SB_MIRROR (below, before ssbo_desc)
@@ -891,16 +896,29 @@ static void vgw_range(uint64_t addr, uint64_t n, uint64_t f) {   // [addr, addr 
     if (!n) return;   // (followed from the start, cache made or not: a range copied later may lie under a write still in flight)
     static uint64_t la, ln, lsub;   // the same pending write again in this submission (a storage buffer bound draw after draw): nothing new
     if (f == UINT64_MAX && addr == la && n == ln && lsub == g_vc_sub) return;
-    if (f == UINT64_MAX) { la = addr; ln = n; lsub = g_vc_sub; }
+    if (f == UINT64_MAX) { la = addr; ln = n; lsub = g_vc_sub; g_vb_pend++; g_vb_pend_bytes += n; }
     g_vgw_changed = 0;
     while (n) {
         VkBuffer b; VkDeviceSize o; uint64_t k = vka_addr_run(addr, n, &b, &o);
-        if (!k) { vgw_all(f); mir_gw(VK_NULL_HANDLE, 0, 0, f); break; }   // (not placed: every range, to be safe)
+        if (!k) { g_vb_all[0]++; vgw_all(f); mir_gw(VK_NULL_HANDLE, 0, 0, f); break; }   // (not placed: every range, to be safe)
         mir_gw(b, o, k, f); vgw_mark(b, o, k, f); addr += k; n -= k;
     }
     if (g_vgw_changed) g_vc_gwgen++;
 }
-void vka_vc_gpu_write(uint64_t addr, uint64_t n) { vgw_range(addr, n, UINT64_MAX); }   // vka_tex.c gw_add: a GPU write recorded in this submission
+// Lichii, burst log (2026-11-30): each distinct GPU write of 32 MiB or more (address, size, source, shader) once, the first 64; their count a frame in the bursts line
+static uint64_t g_vb_big, g_vb_big_bytes;
+void vka_vc_gpu_write(uint64_t addr, uint64_t n, int tag, uint64_t key) {
+    if (n >= (32u << 20)) {
+        static const char *const src[] = {"buffer copy", "buffer fill", "inline update", "storage buffer the shader may write (whole bound range)", "texel buffer the shader may write", "texture → buffer copy"};
+        static struct { uint64_t a, n, key; int tag; } seen[64]; static int nseen;
+        int i = 0; while (i < nseen && !(seen[i].a == addr && seen[i].n == n && seen[i].tag == tag && seen[i].key == key)) i++;
+        if (i == nseen && nseen < 64) { seen[nseen++] = (typeof(seen[0])){addr, n, key, tag};
+            VLOG("VRAM vertex cache: big GPU write #%d: %#llx + %.1f MiB, %s, shader %016llx, frame %llu", nseen, (unsigned long long)addr, n / 1048576.0, tag >= 0 && tag < 6 ? src[tag] : "?",
+                 (unsigned long long)key, (unsigned long long)vka_frame()); }
+        g_vb_big++; g_vb_big_bytes += n;
+    }
+    vgw_range(addr, n, UINT64_MAX);
+}   // vka_tex.c gw_add: a GPU write recorded in this submission
 void vka_vc_gpu_commit(uint64_t fence) {   // vka_tex.c vka_tex_gw_commit: this submission's writes get its fence
     for (int i = 0; i < g_nvgw_cur; i++) if (g_vgw[g_vgw_cur[i]].fence == UINT64_MAX) g_vgw[g_vgw_cur[i]].fence = fence;
     g_nvgw_cur = 0;
@@ -921,12 +939,13 @@ static void vgw_done_flush(void) {
 }
 // GPU writes over e since its copy: 0 none, 1 done (copy it again), 2 one not done (read guest RAM)
 static int vgw_state(const vc_ent *e) {
-    uint64_t gen = 0, f = 0;
+    uint64_t gen = 0, f = 0; int why = 0;
     if (g_vgw_all.gen > e->gwchk) { gen = g_vgw_all.gen; f = g_vgw_all.fence; }
     for (uint64_t r = e->so >> VC_GWR_SHIFT, r1 = (e->so + e->size - 1) >> VC_GWR_SHIFT; r <= r1; r++) {
         uint32_t s = vgw_slot(e->sb, r);
-        if (g_vgw[s].gen > e->gwchk) { gen = 1; if (g_vgw[s].fence > f) f = g_vgw[s].fence; }
+        if (g_vgw[s].gen > e->gwchk) { gen = 1; if (g_vgw[s].fence > f) { f = g_vgw[s].fence; why = g_vgw[s].key == ((uint64_t)(uintptr_t)e->sb ^ r * 0x9E3779B97F4A7C15ull) ? 1 : 2; } }
     }
+    g_vgw_why = why; g_vgw_f = f;
     if (!gen) return 0;
     return f == UINT64_MAX || f > vka_done() ? 2 : 1;
 }
@@ -941,13 +960,14 @@ static void vc_resolve(vc_ent *e) {   // where the CPU writes e's bytes and wher
     if (r > 0 && (e->span = nvn_dirty_span(e->phys, e->size))) { e->kind = 2; return; }
     e->why = r < 0 ? VW_SPLIT : VW_UNTRACKED;
 }
-// A refresh or a GPU write not done, at frame f: 1 = the range has been at it 4 times, each within 3 frames of the last: guest RAM for 300 frames
+// A refresh or a GPU write not done, at frame f: 1 = the range has been at it 4 times, each within 3 frames of the last: guest RAM for 30 frames (DM_VK_VB_COOL; 300 until
+// 2026-11-30: a burst of pending GPU writes then held thousands of ranges in guest RAM for 10-30 s, cool30 run: collapsed frames 3.1 % -> 0.9 %)
 static int vc_churn(vc_ent *e, uint32_t f) {
     // Lichii: count once per frame, not per validation (~46 submissions a frame made one pending GPU write a 300-frame cooldown); DM_VK_VB_CHURN_SUB=1: the old count
     if (e->churn && e->rframe == f && !VKA_ENV("DM_VK_VB_CHURN_SUB", 0)) return 0;
     e->churn =f - e->rframe <= 3 ? (uint8_t)(e->churn + 1) : 1; e->rframe = f;
     if (e->churn < 4) return 0;
-    e->churn = 0; e->cool = f + (uint32_t)VKA_ENV("DM_VK_VB_COOL", 300); vc_drop(e); return 1;   // Lichii: DM_VK_VB_COOL = the cooldown in frames
+    e->churn = 0; e->cool = f + (uint32_t)VKA_ENV("DM_VK_VB_COOL", 30); vc_drop(e); return 1;   // Lichii: DM_VK_VB_COOL = the cooldown in frames
 }
 // Sampled check (every 1024th bind from VRAM): the first 256 bytes of the range as the CPU sees them against their hash at the copy. A change the dirty tracker and the
 // GPU-write marks did not see is a copy shown stale: counted and logged ([RED], the first 8)
@@ -961,7 +981,7 @@ static uint64_t vc_hash(const vc_ent *e) {
 static int vgw_state(const vc_ent *e);
 static void vc_watch(const vc_ent *e) {
     g_vc_wn++;
-    if (vc_hash(e) == e->hash) return;
+    if (!e->hash || vc_hash(e) == e->hash) return;   // (0: copied on the GPU after a write not done yet: the CPU's bytes at the copy were not the copy's)
     if (nvn_dirty_since_span(e->span, e->phys, e->size < 256 ? e->size : 256, e->stamp) || vgw_state(e)) { g_vc_wseen++; return; }   // (copied again at its next check)
     if (++g_vc_wbad <= 8) VRED("VRAM vertex cache: the range %#llx+%#llx (%s) changed with no CPU write or GPU write seen since its copy: draws read stale vertices", (unsigned long long)e->addr,
                                (unsigned long long)e->size, e->kind == 2 ? "through a virtual pool" : "tracked directly");
@@ -976,6 +996,7 @@ static int vc_copy(vc_ent *e, int full, size_t lo, size_t hi, uint32_t f, int *w
     e->stamp = nvn_dirty_now(); nvn_dirty_protect(e->phys, e->size);   // (the stamp before the GPU reads the bytes: a write after it is seen at the next check)
     e->hash = vc_hash(e);
     if (full) { lo = 0; hi = e->size; }
+    if (g_vc_prebar) { vka_barrier(ub); e->hash = 0; }   // DM_VK_VB_GW_REFRESH: after the earlier submissions' writes on the queue
     VkBufferCopy c = {e->so + lo, off + lo, hi - lo}; vk.vkCmdCopyBuffer(ub, e->sb, g_vc_buf, 1, &c);
     VkBufferCopy keep[2]; uint32_t nk = 0;
     if (!full && lo) keep[nk++] = (VkBufferCopy){e->off, off, lo};
@@ -1054,10 +1075,12 @@ static int vc_bind(uint64_t addr, uint64_t size, VkBuffer *b, VkDeviceSize *o) {
     if (VKA_ENV("DM_VK_VB_SHARE", 0)) {   // served by a copy that contains the range (found at the first bind in a submission, kept while it holds)
         vc_ent *c = e->shi ? &g_vc[e->shi - 1] : NULL;
         if (c && !(c->live && c->off != VC_NONE && c->addr == e->sha && c->size == e->shs)) c = NULL;
+        if (c && (int32_t)(c->cool - f) > 0) g_vb_sh_cooled++;
         if (!c && !(e->msub == g_vc_sub && e->mgw == g_vc_gwgen && e->mep == g_vc_ep)) c = vc_find(e, f);
         if (c && vc_serve(c, f, b, o, 1)) {   // (the container is validated like any range: its CPU writes, GPU writes, churn and last bind all cover these bytes)
             e->shi = (uint32_t)(c - g_vc) + 1; e->sha = c->addr; e->shs = c->size; vc_drop(e);
             *o += e->addr - c->addr; g_vc_shared++; return 1; }
+        if (c) { g_vb_sh_refused++; if (e->kind && !vgw_state(e)) g_vb_sh_clean++; }   // (burst counters: would the stream's own bytes have been fine)
         e->shi = 0;
     }
     return vc_serve(e, f, b, o, 0);
@@ -1083,12 +1106,27 @@ static int vc_serve(vc_ent *e, uint32_t f, VkBuffer *b, VkDeviceSize *o, int qui
     // Lichii, flicker bisect (2026-11-30, live, default 0): DM_VK_VB_NOGPU=1 never serves a range from VRAM once a GPU write was seen over it (guest RAM from then on)
     if (gw) e->gpu = 1;
     if (e->gpu && VKA_ENV("DM_VK_VB_NOGPU", 0)) { e->gwchk = g_vc_gwgen; e->why = VW_GPU; VC_NO(VW_GPU); }
-    if (gw == 2) { vc_churn(e, f); e->why = VW_GPU; VC_NO(VW_GPU); }
+    // Lichii, burst fix (2026-11-30): DM_VK_VB_GW_REFRESH (live, default 1; 0 = the old rule below). A write not done yet but in an earlier submission (a real fence) is
+    // before the upload batch on the queue (one queue: the batch is submitted after every committed submission, vka_exec.c), so the copy is made on the GPU after it, with a
+    // barrier first: VRAM instead of guest RAM, and no cooldown. A write in this submission (fence not known yet) still reads guest RAM. Bounded by DM_VK_VB_GW_MB a frame (64).
+    if (gw == 2 && g_vgw_f != UINT64_MAX && !V.multi && VKA_ENV("DM_VK_VB_GW_REFRESH", 1)) {
+        static uint32_t rf; static uint64_t used;
+        if (rf != f) { rf = f; used = 0; }
+        if (used + e->size <= ((uint64_t)VKA_ENV("DM_VK_VB_GW_MB", 64) << 20) && g_nvlate < VC_LATE / 2) {   // (each refresh frees a place later: not into vc_free_later's wait)
+            const int fresh = e->off == VC_NONE; int why; g_vc_prebar = 1; const int ok = vc_copy(e, 1, 0, e->size, f, &why); g_vc_prebar = 0;
+            if (!ok) { e->msub = 0; e->why = (uint8_t)why; VC_NO(why); }
+            used += e->size; g_vb_gwr[0]++; g_vb_gwr_bytes += e->size; g_vc_hit++;
+            if (fresh) { g_vc_new++; if (VKA_ENV("DM_VK_VB_SHARE", 0)) vc_ix_add(e); } else g_vc_rgpu++;
+            e->gwchk = g_vc_gwgen; e->mok = 1; e->fence = vka_rp_fence(); *b = g_vc_buf; *o = e->off; return 1;
+        }
+        if (!quiet) g_vb_gwr[2]++;
+    } else if (gw == 2 && g_vgw_f == UINT64_MAX && !quiet) g_vb_gwr[1]++;
+    if (gw == 2) { if (!quiet) g_vb_trig[g_vgw_why]++; if (VKA_ENV("DM_VK_VB_COOL_GW", 1) && !VKA_ENV("DM_VK_VB_GW_REFRESH", 1) && vc_churn(e, f)) g_vb_cool[0]++; e->why = VW_GPU; VC_NO(VW_GPU); }
     int full = e->off == VC_NONE || e->ep != g_vc_ep || gw == 1; size_t lo = 0, hi = e->size;
     if (full || nvn_dirty_bounds_since(e->span, e->phys, e->size, e->stamp, &lo, &hi)) {
         if (VKA_ENV("DM_VK_VB_FULL", 0)) { full = 1; lo = 0; hi = e->size; }   // flicker bisect: DM_VK_VB_FULL=1 copies the whole range, never keeps bytes of the old copy
         const int fresh = e->off == VC_NONE;
-        if (!fresh && !vc_dyn_ok(f, full ? e->size : hi - lo) && vc_churn(e, f)) { e->why = VW_CHURN; VC_NO(VW_CHURN); }
+        if (!fresh && !vc_dyn_ok(f, full ? e->size : hi - lo) && vc_churn(e, f)) { g_vb_cool[1]++; e->why = VW_CHURN; VC_NO(VW_CHURN); }
         int why; if (!vc_copy(e, full, lo, hi, f, &why)) { e->msub = 0; e->why = (uint8_t)why; VC_NO(why); }   // (not memoized: the next bind tries again)
         if (fresh) { g_vc_new++; if (VKA_ENV("DM_VK_VB_SHARE", 0)) vc_ix_add(e); } else if (gw == 1) g_vc_rgpu++; else if (full) g_vc_rep++; else g_vc_rcpu++;
         // flicker bisect: DM_VK_VB_LATE=1 serves a copy made or refreshed in this submission only from the next one on (guest RAM until then)
@@ -1117,6 +1155,17 @@ void vka_vc_stats(char *b, size_t n, double frames) {
       d0 = g_vc_dyn; db0 = g_vc_dyn_bytes; g0 = g_vc_big; im0 = g_vc_imemo; sh0 = g_vc_shared; }
     { static uint64_t lg0, lp0, gu0; VLOG("VRAM vertex cache per frame: %.2f raw global store pages found after their submission (%.2f changed a tracked range), %.2f store logs bound unread",
         (g_vc_late_pages - lp0) / frames, (g_vc_late_gw - lg0) / frames, (g_vc_gml_unread - gu0) / frames); lg0 = g_vc_late_gw; lp0 = g_vc_late_pages; gu0 = g_vc_gml_unread; }
+    { static uint64_t gr0[3], grb0, a0[3], t0[3], k0[2], sr0, sc0, so0, p0, pb0, bg0, bgb0;
+      VLOG("VRAM vertex cache bursts per frame: whole-memory GPU-write marks %.2f (not placed %.2f, 4 GiB+ %.2f, list full %.2f); pending-write refusals %.1f (the whole-memory mark %.1f, "
+           "own region %.1f, another buffer/region in the slot %.1f); cooldowns started %.2f (pending write %.2f, refreshes %.2f); shared copy refused %.1f (stream's own bytes clean %.1f), "
+           "container in cooldown %.1f; pending GPU writes %.1f (%.3f MiB), of 32 MiB or more %.2f (%.1f MiB); DM_VK_VB_GW_REFRESH copies %.1f (%.2f MiB), refused: write in this "
+           "submission %.1f, over budget or places %.1f",
+           (g_vb_all[0] + g_vb_all[1] + g_vb_all[2] - a0[0] - a0[1] - a0[2]) / frames, (g_vb_all[0] - a0[0]) / frames, (g_vb_all[1] - a0[1]) / frames, (g_vb_all[2] - a0[2]) / frames,
+           (g_vb_trig[0] + g_vb_trig[1] + g_vb_trig[2] - t0[0] - t0[1] - t0[2]) / frames, (g_vb_trig[0] - t0[0]) / frames, (g_vb_trig[1] - t0[1]) / frames, (g_vb_trig[2] - t0[2]) / frames,
+           (g_vb_cool[0] + g_vb_cool[1] - k0[0] - k0[1]) / frames, (g_vb_cool[0] - k0[0]) / frames, (g_vb_cool[1] - k0[1]) / frames, (g_vb_sh_refused - sr0) / frames, (g_vb_sh_clean - sc0) / frames,
+           (g_vb_sh_cooled - so0) / frames, (g_vb_pend - p0) / frames, (g_vb_pend_bytes - pb0) / frames / 1048576.0, (g_vb_big - bg0) / frames, (g_vb_big_bytes - bgb0) / frames / 1048576.0,
+           (g_vb_gwr[0] - gr0[0]) / frames, (g_vb_gwr_bytes - grb0) / frames / 1048576.0, (g_vb_gwr[1] - gr0[1]) / frames, (g_vb_gwr[2] - gr0[2]) / frames);
+      memcpy(a0, g_vb_all, sizeof a0); memcpy(t0, g_vb_trig, sizeof t0); memcpy(k0, g_vb_cool, sizeof k0); sr0 = g_vb_sh_refused; sc0 = g_vb_sh_clean; so0 = g_vb_sh_cooled; p0 = g_vb_pend; pb0 = g_vb_pend_bytes; bg0 = g_vb_big; bgb0 = g_vb_big_bytes; memcpy(gr0, g_vb_gwr, sizeof gr0); grb0 = g_vb_gwr_bytes; }
     h0 = g_vc_hit; m0 = g_vc_miss; memcpy(w0, g_vc_why, sizeof w0); memcpy(c0, c, sizeof c0); y0[0] = g_vc_bytes_g; y0[1] = g_vc_bytes_v; ev0 = g_vc_evict; fl0 = faults;
 }
 // Lichii, opt-in experiments DM_VK_XP_UB_BAR / DM_VK_XP_SB_BAR (bytes, default 0 = off): a fragment-stage uniform buffer (UB), a read-only storage buffer of the fragment stage or
@@ -1137,6 +1186,8 @@ static int bar_copy(int k, uint64_t cap, uint64_t addr, uint64_t size, uint64_t 
 }
 static uint64_t g_mir_full[4];   // DM_VK_SB_MIRROR whole copies by cause: ranges past MIR_P (or past the end), GPU write not placed, invalidation, CPU write log lost
 static uint64_t g_mb_st[6];   // DM_VK_SB_MIRROR_BOUND (below, mb_tally)
+static uint64_t g_mir_excl;   // Lichii DM_VK_SB_MIRROR_GW_OFF_MB: segments no longer mirrored after a huge GPU write
+static uint64_t g_mir_defer[2];   // Lichii DM_VK_SB_MIRROR_COPY_MB: syncs that left bytes for later, the bytes left
 static uint64_t g_mir_st[6];   // Lichii DM_VK_SB_MIRROR (mir_bind): bindings served, bound in place (copy pending or a GPU write in this submission), not mirrored, syncs that copied, bytes copied, whole-segment copies
 static uint64_t g_sbvc[4];   // Lichii DM_VK_SB_VC (ssbo_desc): served, refused by the cache, no size known, copy offset not storage-aligned
 static void census_stats(double frames);   // (below: DM_VK_CENSUS)
@@ -1151,8 +1202,10 @@ void vka_xb_stats(char *b, size_t n, double frames) {
       if (any) VLOG("storage-buffer mirror per frame (DM_VK_SB_MIRROR): %.1f bindings served, %.1f in place (copy pending or GPU write), %.1f not mirrored; %.1f syncs copied %.2f MiB, %.2f whole-segment copies; %.0f tracked-page faults (all users), handling them %.2f ms, re-protecting %.2f ms, protection changes %.2f ms",
                     d[0] / frames, d[1] / frames, d[2] / frames, d[3] / frames, d[4] / frames / 1048576.0, d[5] / frames, fpf, tw / frames / 1e6, tp / frames / 1e6, tt / frames / 1e6);
       static uint64_t f0[4]; uint64_t e[4]; for (int k = 0; k < 4; k++) { e[k] = g_mir_full[k] - f0[k]; f0[k] = g_mir_full[k]; }
-      if (any) VLOG("storage-buffer mirror whole copies caused per frame: %.2f ranges past %d, %.2f GPU writes not placed, %.2f invalidations, %.2f CPU write logs lost",
-                    e[0] / frames, VKA_ENV("DM_VK_SB_MIRROR_P", 8192), e[1] / frames, e[2] / frames, e[3] / frames);
+      static uint64_t df0[2]; const double dfs = (g_mir_defer[0] - df0[0]) / frames, dfb = (g_mir_defer[1] - df0[1]) / frames / 1048576.0; df0[0] = g_mir_defer[0]; df0[1] = g_mir_defer[1];
+      if (any) VLOG("storage-buffer mirror whole copies caused per frame: %.2f ranges past %d, %.2f GPU writes not placed, %.2f invalidations, %.2f CPU write logs lost; "
+                    "over DM_VK_SB_MIRROR_COPY_MB %d: %.2f syncs left %.1f MiB for later",
+                    e[0] / frames, VKA_ENV("DM_VK_SB_MIRROR_P", 8192), e[1] / frames, e[2] / frames, e[3] / frames, VKA_ENV("DM_VK_SB_MIRROR_COPY_MB", 0), dfs, dfb);
       static uint64_t b0[6]; uint64_t c[6]; for (int k = 0; k < 6; k++) { c[k] = g_mb_st[k] - b0[k]; b0[k] = g_mb_st[k]; }
       if (any && VKA_ENV("DM_VK_SB_MIRROR_BOUND", 0))
           VLOG("storage-buffer mirror pages per frame (DM_VK_SB_MIRROR_BOUND): %.2f MiB bound by draws, %.2f MiB copied, %.2f MiB of the copied also bound; bindings %.1f marked, %.1f of no known size, %.1f over 16 MiB",
@@ -1188,7 +1241,7 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi, ui
 // a copy still pending bind in place until the next submission's start. A segment table change re-checks each mirror; one whose segment moved or went is dropped.
 // shortcut: pages the dirty tracker never arms (the front end's command records) and the completion thread's event and counter writes are not followed; upgrade if a shader reads those through a storage buffer
 enum { MIR_N = 8, MIR_P = 8192, MIR_Q = NVN_DIRECT_MAX_QUEUES };
-typedef struct { VkBuffer src, buf; VkDeviceMemory mem; const uint8_t *h; VkDeviceSize size; uint64_t mgen, sub, gpu_sub, wfence, rf[MIR_Q]; int failed, full, wq, np; VkBufferCopy p[MIR_P]; uint64_t *bmb, *bmc; } mir_t;   // bmb, bmc: DM_VK_SB_MIRROR_BOUND's page bitmaps (bound, copied)
+typedef struct { VkBuffer src, buf; VkDeviceMemory mem; const uint8_t *h; VkDeviceSize size; uint64_t mgen, sub, gpu_sub, wfence, rf[MIR_Q]; int failed, full, wq, np; VkBufferCopy p[MIR_P]; uint64_t *bmb, *bmc; uint32_t bf; uint64_t used; int excl; } mir_t;   // bmb, bmc: DM_VK_SB_MIRROR_BOUND's page bitmaps (bound, copied)
 static mir_t g_mir[MIR_N]; static int g_nmir;
 // Lichii (DM_VK_SB_MIRROR_BOUND=1, live): each frame, the mirrors' 4 KiB pages that draws bind (by the binding's known size: its own, else the descriptor's) against
 // the pages the syncs copied, summed over frames and logged with the mirror's line: how much of the copy volume an upload of only the bound ranges (the normal
@@ -1227,11 +1280,18 @@ static void mir_pend(mir_t *m, VkDeviceSize o, uint64_t n) {   // [o, o + n) to 
     if (m->np >= cap) { m->full = 1; m->np = 0; g_mir_full[0]++; return; }
     m->p[m->np++] = (VkBufferCopy){o, o, n};
 }
+static void mir_free(mir_t *m);
 static void mir_gw(VkBuffer b, VkDeviceSize o, uint64_t n, uint64_t f) {   // vgw_range: the GPU writes [o, o + n) of b (b NULL: anything; f UINT64_MAX: in this submission)
     const int cur = f == UINT64_MAX, q = cur ? vka_rp_vkqueue() : -1; const uint64_t wf = cur ? vka_rp_fence() : f;
     for (int i = 0; i < g_nmir; i++) {
         mir_t *m = &g_mir[i];
-        if (m->failed || (b && m->src != b)) continue;
+        if (m->failed || m->excl || (b && m->src != b)) continue;
+        // Lichii, burst fix (2026-12-01): DM_VK_SB_MIRROR_GW_OFF_MB (default 256; 0 = never): a GPU write of that much or more ends this segment's mirror for the run (bound in
+        // place from then on). Shader 737d8a1b58ba0c37 writes ~860 MiB of a 1 GiB segment, bounds unknown: each write had the mirror copy it all again (drops of 1-8 s).
+        // wext_play1 ran with the mirror off by mistake: 15 such writes, no long drop, the same frame time
+        { const uint64_t off = (uint64_t)VKA_ENV("DM_VK_SB_MIRROR_GW_OFF_MB", 256) << 20;
+          if (b && off && n >= off) { m->excl = 1; m->np = 0; m->full = 0; mir_free(m); m->buf = VK_NULL_HANDLE; m->mem = VK_NULL_HANDLE; g_mir_excl++;
+              VLOG("storage-buffer mirror: %#llx+%#llx no longer mirrored (a GPU write of %.1f MiB into it)", (unsigned long long)(uintptr_t)m->h, (unsigned long long)m->size, n / 1048576.0); continue; } }
         if (cur) m->gpu_sub = g_vc_sub;
         if (wf > m->wfence) m->wfence = wf;
         m->wq = m->wq == -2 || m->wq == q ? q : -1;   // (-2 none pending, -1 several queues or not known)
@@ -1256,12 +1316,12 @@ static mir_t *mir_get(uint64_t addr, VkBuffer b, VkDeviceSize o) {   // the mirr
     for (int i = 0; i < g_nmir; i++) {
         mir_t *m = &g_mir[i]; VkBuffer b2;
         if (m->mgen != mg) {   // (a refusal is tried again after a table change)
-            if (m->failed || mir_seg(m->h, &b2) != m->size || b2 != m->src) {
+            if (m->failed || (!m->excl && (mir_seg(m->h, &b2) != m->size || b2 != m->src)) || (m->excl && mir_seg(m->h, &b2) != m->size)) {   // (an excluded one stays while its segment does)
                 if (!m->failed) VLOG("storage-buffer mirror: %#llx+%#llx dropped (its segment changed)", (unsigned long long)(uintptr_t)m->h, (unsigned long long)m->size);
                 mir_free(m); g_mir[i--] = g_mir[--g_nmir]; continue; }
             m->mgen = mg;
         }
-        if (m->src == b) return m->failed ? NULL : m;
+        if (m->src == b) return m->failed || m->excl ? NULL : m;
     }
     if (g_nmir == MIR_N) return NULL;
     mir_t *m = &g_mir[g_nmir++]; memset(m, 0, sizeof *m); m->src = b; m->mgen = mg; m->failed = 1; m->wq = -2;
@@ -1307,7 +1367,7 @@ static void mir_sync(VkCommandBuffer cb) {
     // protecting once a frame instead of at every sync left the faults the same and copied ~150 MiB a frame: removed)
     for (int i = 0; i < g_nmir; i++) {
         mir_t *m = &g_mir[i];
-        if (m->failed) continue;
+        if (m->failed || m->excl) continue;
         if (m->sub && VKA_ENV("DM_VK_SB_MIRROR_FREEZE", 0)) { m->np = 0; m->full = 0; m->wq = -2; m->wfence = 0; continue; }   // (frozen: no copies)
         const uintptr_t lo = (uintptr_t)m->h, hi = lo + m->size;
         if (nwr < 0) { if (!m->full) g_mir_full[3]++; m->full = 1; m->np = 0; }   // (the log overflowed)
@@ -1319,10 +1379,32 @@ static void mir_sync(VkCommandBuffer cb) {
         for (int k = 0; k < MIR_Q && !wait; k++) wait = k != q && m->rf[k] > done;
         if (wait) continue;   // (an earlier reader or writer on another queue may still run: bound in place until it is done)
         if (m->full) { nvn_dirty_protect(m->h, m->size); m->p[0] = (VkBufferCopy){0, 0, m->size}; m->np = 1; m->full = 0; g_mir_st[5]++; }
-        if (m->np) {
-            vk.vkCmdCopyBuffer(cb, m->src, m->buf, (uint32_t)m->np, m->p);
-            for (int k = 0; k < m->np; k++) { g_mir_st[4] += m->p[k].size; if (VKA_ENV("DM_VK_SB_MIRROR_BOUND", 0)) { mb_tally(); mb_mark(&m->bmc, m, m->p[k].dstOffset, m->p[k].size); } }
+        // Lichii, burst fix (2026-11-30): DM_VK_SB_MIRROR_COPY_MB (default 0 = no limit; mirmb_play1 at 128: worse, ~8 s at 10 fps instead of a spike) bytes copied a frame per mirror.
+        // (Named DM_VK_SB_MIRROR_MB at first, which is the mirrors' total size cap below: setting it to 0 turned the mirror off.) Shader 737d8a1b58ba0c37 binds an
+        // ~860 MiB storage buffer it may write, marked whole: each submission after it copied all of it again (gwref_play1: 701 MiB a frame, a 1.1 s stall; ~100 ms spikes).
+        // Past the budget the rest stays pending and the mirror binds in place (guest RAM) until a later sync has copied it all.
+        const uint32_t fr = (uint32_t)vka_frame(); if (m->bf != fr) { m->bf = fr; m->used = 0; } uint64_t used = m->used;
+        const uint64_t cap = (uint64_t)VKA_ENV("DM_VK_SB_MIRROR_COPY_MB", 0) << 20;
+        int nc = 0; VkDeviceSize part = 0;   // ranges copied whole, then part of the next
+        if (!cap) nc = m->np;
+        else while (nc < m->np && used < cap) {
+            if (m->p[nc].size <= cap - used) { used += m->p[nc].size; nc++; continue; }
+            part = cap - used; used = cap; break;
+        }
+        m->used = used;
+        if (nc || part) {
+            VkBufferCopy tail = part ? (VkBufferCopy){m->p[nc].srcOffset, m->p[nc].dstOffset, part} : (VkBufferCopy){0};
+            if (nc) vk.vkCmdCopyBuffer(cb, m->src, m->buf, (uint32_t)nc, m->p);
+            if (part) vk.vkCmdCopyBuffer(cb, m->src, m->buf, 1, &tail);
+            for (int k = 0; k <= nc && k < m->np; k++) { const VkBufferCopy *c = k < nc ? &m->p[k] : &tail; if (!c->size) continue; g_mir_st[4] += c->size;
+                if (VKA_ENV("DM_VK_SB_MIRROR_BOUND", 0)) { mb_tally(); mb_mark(&m->bmc, m, c->dstOffset, c->size); } }
             m->rf[q] = fence; any = 1;
+        }
+        if (nc < m->np) {   // (some left: the next syncs copy it; bound in place till then)
+            if (part) { m->p[nc].srcOffset += part; m->p[nc].dstOffset += part; m->p[nc].size -= part; }
+            memmove(m->p, m->p + nc, (size_t)(m->np - nc) * sizeof *m->p); m->np -= nc;
+            g_mir_defer[0]++; for (int k = 0; k < m->np; k++) g_mir_defer[1] += m->p[k].size;
+            continue;
         }
         m->np = 0; m->wfence = 0; m->wq = -2; m->sub = sub;
     }
@@ -1573,7 +1655,7 @@ static VkBufferView tbuf_view(const vka_shader *sh, const vka_res *r) {
         return VK_NULL_HANDLE;
     }
     census(-1, storage && (r->flags & DMSH_VK_BF_RW) ? CS_TB_RW : CS_TB_RO, b, o, run);
-    if (storage && (r->flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(addr, run);   // the shader may store into it
+    if (storage && (r->flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(addr, run, 1, sh->key);   // the shader may store into it
     return tbv_get(b, o, run, f);
 }
 // ---------- Set 0 from the walk ----------
@@ -1609,6 +1691,24 @@ static void nan_fs_bindings(const vka_dstate *d, const vka_shader *fs, int n) {
     if (g_nhchk) vka_after(vka_fence_last() + 1, hchk_done, NULL);
 }
 // One stage's results as descriptor writes. 0 = the draw cannot run (logged)
+// Lichii, burst fix (2026-11-30): DM_VK_SB_WEXT (live, default 1; 0 = the whole binding): a dispatch's written storage buffer is marked only as far as its stores can reach
+// (the recompiler's StorageWriteExtent, as the normal renderer's buffer cache uses it), not the whole bound range. Shader 737d8a1b58ba0c37 binds ~860 MiB it may write:
+// marked whole, every cached vertex range and the storage-buffer mirror under it were copied again (bursts at 10 fps, a 1.1 s stall, ~100 ms spikes)
+static struct { uint32_t g[3]; int ind; } g_disp;   // the dispatch being bound (vka_dispatch)
+static uint64_t sb_reach(int st, const vka_shader *sh, const vka_res *r, uint64_t range) {
+    if (st != 5 || !VKA_ENV("DM_VK_SB_WEXT", 1)) return range;
+    const uint32_t block[3] = {sh->e->local[0], sh->e->local[1], sh->e->local[2]};
+    const uint64_t x = vka_rc_write_extent(sh, r->binding, block, g_disp.ind ? NULL : g_disp.g);
+    if (range >= (32u << 20)) {   // (the big ones, once per shader and binding: what the extent made of them)
+        static struct { uint64_t key; uint16_t b; } seen[64]; static int ns; int i = 0;
+        while (i < ns && !(seen[i].key == sh->key && seen[i].b == r->binding)) i++;
+        if (i == ns && ns < 64) { seen[ns].key = sh->key; seen[ns].b = r->binding; ns++;
+            if (x == UINT64_MAX) VLOG("storage buffer write reach: shader %016llx binding %u: not known (%s): the whole %.1f MiB", (unsigned long long)sh->key, r->binding, g_disp.ind ? "indirect dispatch" : "no bound", range / 1048576.0);
+            else VLOG("storage buffer write reach: shader %016llx binding %u: %llu bytes of %.1f MiB (groups %u,%u,%u, local %u,%u,%u)", (unsigned long long)sh->key, r->binding, (unsigned long long)x, range / 1048576.0,
+                      g_disp.g[0], g_disp.g[1], g_disp.g[2], block[0], block[1], block[2]); }
+    }
+    return x < range ? x : range;
+}
 static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const vka_res *r, int n, int pool, c0_at *c0) {
     for (int i = 0; i < n; i++) {
         if (g_w.n == 512) { VRED_ONCE("more than 512 descriptors in one draw"); return 0; }
@@ -1624,7 +1724,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                 ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi, !(r[i].flags & DMSH_VK_BF_RW) && (xm ? xm >> st & 1 : st == 1 || st == 5) ? (uint64_t)VKA_ENV("DM_VK_XP_SB_BAR", 0) : 0,
                                          !(r[i].flags & DMSH_VK_BF_RW), r[i].dsize)
                              : ubo_desc(r[i].addr, r[i].size, bi, (xm ? xm >> st & 1 : st == 1) ? (uint64_t)VKA_ENV("DM_VK_XP_UB_BAR", 0) : 0); }
-                if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(r[i].addr, bi->range);   // the shader may store into it
+                if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(r[i].addr, sb_reach(st, sh, &r[i], bi->range), 0, sh->key);   // the shader may store into it
                 if (ok) census(st, !storage ? CS_UB : (r[i].flags & DMSH_VK_BF_RW) ? CS_SB_RW : CS_SB_RO, bi->buffer, bi->offset, bi->range);
                 break;
             case VKA_R_C1: if (sh->c1_len) *bi = (VkDescriptorBufferInfo){sh->c1.buf, sh->c1.off, (sh->c1_len + 15) & ~(VkDeviceSize)15}; else ok = 0; break;
@@ -2503,6 +2603,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         if (dp->ind) VRED_ONCE("indirect dispatch of a program with its shared memory in the spill buffer (%016llx): its %llu slices are shared by workgroups that many apart", (unsigned long long)sh[5]->key, (unsigned long long)ns);
     }
     c0_at c0 = {0};
+    g_disp.ind = dp->ind != 0; g_disp.g[0] = dp->x > 0 ? (uint32_t)dp->x : 0; g_disp.g[1] = dp->y > 0 ? (uint32_t)dp->y : 0; g_disp.g[2] = dp->z > 0 ? (uint32_t)dp->z : 0;
     walk_all(d, sh);
     if (!bind_sets(d, sh, &lay, VK_PIPELINE_BIND_POINT_COMPUTE, &c0)) { g_skipped++, vka_skip_line[__LINE__ & 2047]++; return; }
     if (dp->ind && c0.buf) {   // the group counts the GPU wrote, into c0's dispatch words before the dispatch reads them (nvn_mtl.m g_c0_dim_buf); NVN2 reads them at c0 + 4 too

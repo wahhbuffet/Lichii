@@ -787,10 +787,10 @@ static uint64_t mem_hash(const uint8_t *p, uint64_t n) { uint64_t h = 1469598103
 enum { GW_COPY, GW_FILL, GW_UPDATE, GW_OPAQUE };
 typedef struct { uint64_t lo, hi, src, seq, fence; uint32_t kind, value; uint8_t *data; } gw_t;
 static gw_t *g_gw; static int g_ngw, g_gwcap; static uint64_t g_gwseq = 1, g_gw_redo, g_gw_over, g_gw_late;
-void vka_vc_gpu_write(uint64_t addr, uint64_t n); void vka_vc_gpu_done(uint64_t addr, uint64_t n, uint64_t fence); void vka_vc_gpu_commit(uint64_t fence); void vka_vc_invalidate(void);   // vka_draw.c: the VRAM vertex cache
-static void gw_add(int kind, uint64_t dst, uint64_t n, uint64_t src, uint32_t value, const void *data) {
+void vka_vc_gpu_write(uint64_t addr, uint64_t n, int tag, uint64_t key); void vka_vc_gpu_done(uint64_t addr, uint64_t n, uint64_t fence); void vka_vc_gpu_commit(uint64_t fence); void vka_vc_invalidate(void);   // vka_draw.c: the VRAM vertex cache
+static void gw_add(int kind, uint64_t dst, uint64_t n, uint64_t src, uint32_t value, const void *data, int tag, uint64_t key) {
     if (!n) return;
-    vka_vc_gpu_write(dst, n);
+    vka_vc_gpu_write(dst, n, tag, key);
     pthread_mutex_lock(&g_tmu);
     if (g_ngw == g_gwcap) { g_gwcap = g_gwcap ? 2 * g_gwcap : 256; g_gw = realloc(g_gw, (size_t)g_gwcap * sizeof *g_gw); }
     if (kind == GW_OPAQUE)   // the same range again in this submission (a storage buffer bound by draw after draw): one entry, at the newest place
@@ -800,10 +800,10 @@ static void gw_add(int kind, uint64_t dst, uint64_t n, uint64_t src, uint32_t va
     g_gw[g_ngw++] = (gw_t){dst, dst + n, src, g_gwseq++, 0, (uint32_t)kind, value, cp};
     pthread_mutex_unlock(&g_tmu);
 }
-void vka_tex_gw_copy(uint64_t src, uint64_t dst, uint64_t n) { gw_add(GW_COPY, dst, n, src, 0, NULL); }
-void vka_tex_gw_fill(uint64_t dst, uint64_t n, uint32_t value) { gw_add(GW_FILL, dst, n, 0, value, NULL); }
-void vka_tex_gw_update(uint64_t dst, uint64_t n, const void *data) { gw_add(GW_UPDATE, dst, n, 0, 0, data); }
-void vka_tex_gw_opaque(uint64_t dst, uint64_t n) { gw_add(GW_OPAQUE, dst, n, 0, 0, NULL); }
+void vka_tex_gw_copy(uint64_t src, uint64_t dst, uint64_t n) { gw_add(GW_COPY, dst, n, src, 0, NULL, 0, 0); }
+void vka_tex_gw_fill(uint64_t dst, uint64_t n, uint32_t value) { gw_add(GW_FILL, dst, n, 0, value, NULL, 1, 0); }
+void vka_tex_gw_update(uint64_t dst, uint64_t n, const void *data) { gw_add(GW_UPDATE, dst, n, 0, 0, data, 2, 0); }
+void vka_tex_gw_opaque(uint64_t dst, uint64_t n, int src, uint64_t key) { gw_add(GW_OPAQUE, dst, n, 0, 0, NULL, 3 + src, key); }
 // Stores through raw global memory (an address the shader loaded: dmsh_abi.h DMSH_GMEM_LOG_*) land where only the GPU knows: each draw or dispatch with such stores gets a write
 // log of its own, read once its submission is done; its pages become writes of unknown bytes, done (the images over them are uploaded again)
 enum { GML_N = 256, GML_BYTES = (1 + (1 << DMSH_GMEM_LOG_LOG2)) * 4 };

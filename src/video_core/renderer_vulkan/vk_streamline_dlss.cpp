@@ -414,8 +414,10 @@ sl::Resource Resource(VkImage image, VkImageView view, VkFormat format, VkImageL
 } // Anonymous namespace
 
 StreamlineDlssUpscaler::StreamlineDlssUpscaler(const Device& device_, Scheduler& scheduler_,
-                                               MemoryAllocator& memory_allocator_)
-    : device{device_}, scheduler{scheduler_}, memory_allocator{memory_allocator_} {
+                                               MemoryAllocator& memory_allocator_,
+                                               UpscaleRecorder* recorder_)
+    : device{device_}, scheduler{scheduler_}, memory_allocator{memory_allocator_},
+      recorder{recorder_} {
     if (!Streamline::IsDlssAvailable()) {
         throw vk::Exception(VK_ERROR_FEATURE_NOT_PRESENT);
     }
@@ -467,10 +469,35 @@ StreamlineDlssUpscaler::~StreamlineDlssUpscaler() {
     }
 }
 
+void StreamlineDlssUpscaler::RecordOutside(std::function<void(vk::CommandBuffer)> command) {
+    if (recorder != nullptr) {
+        recorder->Record(std::move(command));
+        return;
+    }
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record(std::move(command));
+}
+
+void StreamlineDlssUpscaler::FinishRecorded() {
+    if (recorder != nullptr) {
+        recorder->Finish();
+    } else {
+        scheduler.Finish();
+    }
+}
+
+void StreamlineDlssUpscaler::InvalidateRecorded() {
+    if (recorder != nullptr) {
+        recorder->InvalidateState();
+    } else {
+        scheduler.InvalidateState();
+    }
+}
+
 void StreamlineDlssUpscaler::CreateOutput(VkExtent2D upscale_size) {
     if (output_image) {
         stats.finishes.fetch_add(1, std::memory_order_relaxed);
-        scheduler.Finish(); // the old output may still be in use
+        FinishRecorded(); // the old output may still be in use
     }
     stats.rebuilds.fetch_add(1, std::memory_order_relaxed);
     output_image = memory_allocator.CreateImage(VkImageCreateInfo{
@@ -506,8 +533,7 @@ void StreamlineDlssUpscaler::CreateOutput(VkExtent2D upscale_size) {
             .layerCount = 1,
         },
     });
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([image = *output_image](vk::CommandBuffer cmdbuf) {
+    RecordOutside([image = *output_image](vk::CommandBuffer cmdbuf) {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                                VkImageMemoryBarrier{
@@ -534,7 +560,7 @@ void StreamlineDlssUpscaler::CreateOutput(VkExtent2D upscale_size) {
 void StreamlineDlssUpscaler::CreateTightInputs(const Inputs& in) {
     if (tight[0].image) {
         stats.finishes.fetch_add(1, std::memory_order_relaxed);
-        scheduler.Finish(); // the old copies may still be in use
+        FinishRecorded(); // the old copies may still be in use
     }
     const std::array<const Image*, 3> sources{&in.color, &in.depth, &in.motion_vectors};
     for (size_t i = 0; i < tight.size(); ++i) {
@@ -624,7 +650,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
     }
     if (options_changed && !extent_changed) {
         stats.finishes.fetch_add(1, std::memory_order_relaxed);
-        scheduler.Finish();
+        FinishRecorded();
     }
     if (extent_changed) {
         CreateOutput(in.upscale_size);
@@ -702,8 +728,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
                                        in.motion_vectors.format);
     }
 
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([this, in, options, options_changed, requested = requested_quality,
+    RecordOutside([this, in, options, options_changed, requested = requested_quality,
                       preset_setting = settings.preset, effective_preset, index, constants,
                       set_constants, tight_now, tight_images, tight_views,
                       frame_gen, frame_gen_inputs, output_image_handle = *output_image,
@@ -1022,7 +1047,7 @@ bool StreamlineDlssUpscaler::Upscale(const Inputs& in) {
         stats.since = now;
     });
     // DLSS binds its own pipelines and descriptors on the command buffer.
-    scheduler.InvalidateState();
+    InvalidateRecorded();
     return true;
 }
 

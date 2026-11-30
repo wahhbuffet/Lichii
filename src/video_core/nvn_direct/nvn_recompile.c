@@ -173,6 +173,12 @@ static void guard_poll(void) {
 static _Thread_local const vka_dstate* t_draw;
 static _Thread_local int t_prim = -1;   // Lichii: its NVN primitive (-1: a dispatch)
 static _Thread_local uint64_t t_vin_types;
+typedef struct { unsigned n; struct { uint16_t binding; uint8_t indirect; nvn_direct_write_extent x; } e[]; } rc_wext;   // Lichii (vka_shader.wext)
+uint64_t vka_rc_write_extent(const vka_shader* sh, uint16_t binding, const uint32_t block[3], const uint32_t* grid) {
+    const rc_wext* w = sh ? sh->wext : NULL;
+    for (unsigned i = 0; w && i < w->n; i++) if (w->e[i].binding == binding) return w->e[i].indirect ? UINT64_MAX : nvn_direct_resolve_write_extent(&w->e[i].x, block, grid);
+    return UINT64_MAX;
+}
 void vka_rc_draw(const vka_dstate* d, int prim) { t_draw = d; t_prim = prim; t_vin_types = d->vin_types; guard_poll(); }
 uint64_t vka_rc_vin_types(void) { return t_vin_types; }
 // Lichii: a geometry shader's input primitive for the draw now, 1 + Shader::InputTopology: the hardware hands a geometry shader the draw's primitives, which
@@ -625,6 +631,13 @@ static void rc_make(rc_shader* r, uint64_t key, const nvn_direct_shader* o, cons
     for (unsigned k = 0; k < o->desc_count; k++) if (o->descs[k].kind == NVN_DIRECT_DESC_TEXTURE) {   // (the descriptors' order is RescalingPass's texture order)
         r->sh->scale_tex_binding = o->descs[k].binding; r->sh->scale_tex_bit = (uint8_t)nvn_direct_scale_texture_bit((uint32_t)r->st);
         r->sh->scale_tex_bits = (uint8_t)nvn_direct_scale_texture_bits((uint32_t)r->st); break; }
+    {   // Lichii: written storage buffers' reach (the normal renderer's StorageWriteExtent), for vka_draw.c's GPU-write marks of a dispatch
+        unsigned n = 0; for (unsigned k = 0; k < o->desc_count; k++) n += o->descs[k].kind == NVN_DIRECT_DESC_STORAGE && o->descs[k].is_written && o->descs[k].write_extent.bounded;
+        rc_wext* w = n && r->st == 5 ? malloc(sizeof *w + n * sizeof w->e[0]) : NULL;
+        if (w) { w->n = 0; for (unsigned k = 0; k < o->desc_count; k++) if (o->descs[k].kind == NVN_DIRECT_DESC_STORAGE && o->descs[k].is_written && o->descs[k].write_extent.bounded) {
+            w->e[w->n].binding = o->descs[k].binding; w->e[w->n].indirect = o->descs[k].indirect_offset != ~0u; w->e[w->n].x = o->descs[k].write_extent; w->n++; }
+          r->sh->wext = w; }
+    }
     for (unsigned k = 0; k < r->sh->e->bind_count; k++) if (r->sh->b[k].kind == VKA_KIND_LOOP_GUARD && !r->sh->loop_guard.buf && vka_static(16, V.sb_align, &r->sh->loop_guard)) {
         memset(r->sh->loop_guard.ptr, 0, 16); guard_add(key, &r->sh->loop_guard); }
 }

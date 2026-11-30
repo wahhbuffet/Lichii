@@ -171,6 +171,7 @@ void vka_heap_line(char *o, size_t n);               // vka_dev.c (Lichii): the 
 int vka_dev_ext(const char *name);                  // vka_dev.c (Lichii): the host's device has the extension enabled
 int vka_async_pipelines(void);                     // vka_dev.c: Lichii's asynchronous shader building setting (nvn_direct_device.async_pipelines)
 int vka_prewarm_all_pipelines(void);               // vka_dev.c: Lichii's per-game Precompile All Shaders request
+VkImageView vka_host_upscale(VkCommandBuffer cb, const nvn_direct_upscale_desc *d, const char **name);   // vka_dev.c: OP_DLSS through Lichii's DLSS / FSR 4 (nvn_direct_device.upscale); VK_NULL_HANDLE: not run
 int vka_host_tick_done(uint64_t tick);             // vka_dev.c: Lichii's GPU work up to its scheduler's tick is done: 1, not yet 0, not known -1 (nvn_direct_device.tick_done)
 void vka_pipeline_notify(int built);                // vka_dev.c: a pipeline made off the frame path starts (0) or is done (1): the host's "building shaders"
 void vka_stop(void);                                // vka_dev.c: as after a hang nothing more is submitted and every fence reads as done, silently; waits return at once
@@ -422,6 +423,7 @@ typedef struct vka_shader {
     uint16_t scale_tex_binding;         // Lichii: a recompiled shader's first texture binding and that texture's bit in the render scale's push constants
     uint8_t scale_tex_bit, scale_tex_bits;   // (nvn_direct.h nvn_direct_scale_texture_bit; scale_tex_bits 0: no textures)
     uint8_t gs_in;                      // Lichii: a recompiled geometry shader's input primitive (nvn_recompile.c vka_rc_gs_input), 0 for the other stages
+    void *wext;                         // Lichii: a recompiled compute shader's written storage buffers' reach (nvn_recompile.c vka_rc_write_extent), NULL none
 } vka_shader;
 // by NVN stage; bad: stages whose shader is refused (bit = NVN stage) or VKA_BAD_MISSING (their draws are skipped). Lichii: depth, recompiled shaders' depth mode
 // (1 + gl_depth: the pre-rasterization stages are translated for one, vka_rc_shader; 0: any)
@@ -447,7 +449,8 @@ VkShaderModule vka_shader_vin_module(vka_shader *s, uint32_t umask, uint32_t sma
 // stage, -1 without a kept control section); a shader by key; a recompiled compute shader's c[0]
 void vka_rc_keep(const prog_t *p);
 typedef struct vka_dstate vka_dstate;
-void vka_rc_draw(const vka_dstate *d, int prim);   // (Lichii: prim, the draw's NVN primitive; -1 a dispatch)
+void vka_rc_draw(const vka_dstate *d, int prim);
+uint64_t vka_rc_write_extent(const vka_shader *sh, uint16_t binding, const uint32_t block[3], const uint32_t *grid);   // Lichii: bytes a dispatch can store past binding's pointer, UINT64_MAX not known   // (Lichii: prim, the draw's NVN primitive; -1 a dispatch)
 uint32_t vka_rc_gs_input(void);                     // Lichii: 1 + the Shader::InputTopology a geometry shader is translated for at this draw
 uint64_t vka_rc_vin_types(void);                    // the draw's vertex input types (vka_dstate.vin_types)
 vka_shader *vka_rc_shader(const prog_t *p, unsigned i, uint64_t key, uint32_t prim_inputs, int gl_depth, int *st);
@@ -563,7 +566,8 @@ void vka_tex_id_check(int id);                      // DM_VK_NANSCAN: has textur
 void vka_tex_gw_copy(uint64_t src, uint64_t dst, uint64_t n);
 void vka_tex_gw_fill(uint64_t dst, uint64_t n, uint32_t value);
 void vka_tex_gw_update(uint64_t dst, uint64_t n, const void *data);
-void vka_tex_gw_opaque(uint64_t dst, uint64_t n);   // bytes the host does not know at recording (shader stores, texture → buffer copies)
+void vka_tex_gw_opaque(uint64_t dst, uint64_t n, int src, uint64_t key);   // src (burst log): 0 storage buffer, 1 texel buffer, 2 texture → buffer copy; key: the shader's (0: none)
+//   // bytes the host does not know at recording (shader stores, texture → buffer copies)
 int vka_tex_gml_take(VkDescriptorBufferInfo *bi);  // a raw global memory write log for one draw or dispatch, read when its submission is done (0 = none free)
 void vka_tex_gw_commit(uint64_t fence);
 void vka_tex_watch_dispatch(uint64_t key);         // DM_VK_NANSCAN: compute shaders by submission, for the storage watch             // the writes recorded since the last commit belong to this submission

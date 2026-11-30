@@ -15,6 +15,7 @@
 #include <string>
 
 #include "common/common_types.h"
+#include "video_core/renderer_vulkan/vk_upscale_recorder.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -51,6 +52,10 @@ public:
         f32 camera_near = 0.1f;
         f32 camera_far = 25000.0f;
         std::array<f32, 2> jitter{}; ///< Offset the scene was drawn with, in render pixels.
+        /// Turns a motion vector into render pixels.
+        std::array<f32, 2> motion_vector_scale{1.0f, 1.0f};
+        bool hdr = false;            ///< Linear HDR colour instead of tonemapped.
+        bool depth_inverted = false; ///< Reversed depth (1 near, 0 far).
     };
 
     /// Whether FSR 4 is turned on and the device can run it: AMD's driver on Windows, and on Linux
@@ -60,7 +65,8 @@ public:
     /// Throws vk::Exception when FSR 4 can't start on this device: the runtime is missing or
     /// doesn't check out, or it offers no FSR 4 for the GPU.
     explicit Fsr4Upscaler(const Device& device, Scheduler& scheduler,
-                          MemoryAllocator& memory_allocator);
+                          MemoryAllocator& memory_allocator,
+                          UpscaleRecorder* recorder = nullptr);
     ~Fsr4Upscaler();
 
     /// Records one evaluation into the output image (RGBA16F at the upscale size, GENERAL
@@ -78,7 +84,12 @@ public:
     }
 
 private:
-    bool CreateContext(VkExtent2D render_size, VkExtent2D upscale_size);
+    /// Lichii's scheduler, or the recorder given at construction (NVN2 direct mode).
+    void RecordOutside(std::function<void(vk::CommandBuffer)> command);
+    void FinishRecorded();
+    void InvalidateRecorded();
+
+    bool CreateContext(VkExtent2D render_size, VkExtent2D upscale_size, u32 flags);
     void DestroyContext();
     void CreateOutput(VkExtent2D upscale_size);
     void CreateExposure();
@@ -86,12 +97,14 @@ private:
     const Device& device;
     Scheduler& scheduler;
     MemoryAllocator& memory_allocator;
+    UpscaleRecorder* recorder;
     std::shared_ptr<const FfxRuntime::Api> api;
     u64 provider_id{};
     std::string provider_name;
     void* context{}; ///< ffxContext
     VkExtent2D render_extent{};
     VkExtent2D upscale_extent{};
+    u32 context_flags{}; ///< ffxCreateContextDescUpscale::flags of the context
     vk::Image output_image;
     vk::ImageView output_view;
     vk::Image exposure_image; ///< 1x1 R32F holding 1 (the input is tonemapped, unit exposure)

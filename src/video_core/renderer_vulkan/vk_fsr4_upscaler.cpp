@@ -210,8 +210,9 @@ bool Fsr4Upscaler::IsWanted(const Device& device) {
 }
 
 Fsr4Upscaler::Fsr4Upscaler(const Device& device_, Scheduler& scheduler_,
-                           MemoryAllocator& memory_allocator_)
+                           MemoryAllocator& memory_allocator_, UpscaleRecorder* recorder_)
     : device{device_}, scheduler{scheduler_}, memory_allocator{memory_allocator_},
+      recorder{recorder_},
       api{FfxRuntime::Acquire()} {
     const auto provider = api ? FindFsr4(*api, device) : std::nullopt;
     if (!provider) {
@@ -222,6 +223,31 @@ Fsr4Upscaler::Fsr4Upscaler(const Device& device_, Scheduler& scheduler_,
     CreateExposure();
 }
 
+void Fsr4Upscaler::RecordOutside(std::function<void(vk::CommandBuffer)> command) {
+    if (recorder != nullptr) {
+        recorder->Record(std::move(command));
+        return;
+    }
+    scheduler.RequestOutsideRenderPassOperationContext();
+    scheduler.Record(std::move(command));
+}
+
+void Fsr4Upscaler::FinishRecorded() {
+    if (recorder != nullptr) {
+        recorder->Finish();
+    } else {
+        scheduler.Finish();
+    }
+}
+
+void Fsr4Upscaler::InvalidateRecorded() {
+    if (recorder != nullptr) {
+        recorder->InvalidateState();
+    } else {
+        scheduler.InvalidateState();
+    }
+}
+
 Fsr4Upscaler::~Fsr4Upscaler() {
     DestroyContext();
 }
@@ -230,13 +256,13 @@ void Fsr4Upscaler::DestroyContext() {
     if (context == nullptr) {
         return;
     }
-    scheduler.Finish(); // recorded dispatches may still use it
+    FinishRecorded(); // recorded dispatches may still use it
     ffxContext ctx = context;
     api->destroy_context(&ctx, nullptr);
     context = nullptr;
 }
 
-bool Fsr4Upscaler::CreateContext(VkExtent2D render_size, VkExtent2D upscale_size) {
+bool Fsr4Upscaler::CreateContext(VkExtent2D render_size, VkExtent2D upscale_size, u32 flags) {
     DestroyContext();
     ffxCreateBackendVKDesc backend{};
     backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
@@ -254,8 +280,8 @@ bool Fsr4Upscaler::CreateContext(VkExtent2D render_size, VkExtent2D upscale_size
     ffxCreateContextDescUpscale create{};
     create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     create.header.pNext = &api_version.header;
-    // Tonemapped LDR colour, standard (not reversed) finite depth, exposure given (unit).
-    create.flags = 0;
+    // Finite depth, exposure given (unit); HDR colour and reversed depth when the inputs say so.
+    create.flags = flags;
     create.maxRenderSize = {render_size.width, render_size.height};
     create.maxUpscaleSize = {upscale_size.width, upscale_size.height};
     create.fpMessage = Message;
@@ -270,6 +296,7 @@ bool Fsr4Upscaler::CreateContext(VkExtent2D render_size, VkExtent2D upscale_size
     context = ctx;
     render_extent = render_size;
     upscale_extent = upscale_size;
+    context_flags = flags;
 #if defined(__linux__) && !defined(__ANDROID__)
     LOG_INFO(Render_Vulkan, "FSR 4: fsr4-vk {} context {}x{} -> {}x{}", provider_name,
              render_size.width, render_size.height, upscale_size.width, upscale_size.height);
@@ -298,8 +325,7 @@ void Fsr4Upscaler::CreateExposure() {
         .pQueueFamilyIndices = nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     });
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([image = *exposure_image](vk::CommandBuffer cmdbuf) {
+    RecordOutside([image = *exposure_image](vk::CommandBuffer cmdbuf) {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                0,
                                Barrier(image, COLOR_RANGE, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -319,7 +345,7 @@ void Fsr4Upscaler::CreateExposure() {
 
 void Fsr4Upscaler::CreateOutput(VkExtent2D upscale_size) {
     if (output_image) {
-        scheduler.Finish(); // the old output may still be in use
+        FinishRecorded(); // the old output may still be in use
     }
     output_image = memory_allocator.CreateImage(VkImageCreateInfo{
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -348,8 +374,7 @@ void Fsr4Upscaler::CreateOutput(VkExtent2D upscale_size) {
         .components{},
         .subresourceRange = COLOR_RANGE,
     });
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([image = *output_image](vk::CommandBuffer cmdbuf) {
+    RecordOutside([image = *output_image](vk::CommandBuffer cmdbuf) {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                                Barrier(image, COLOR_RANGE, 0,
@@ -362,12 +387,15 @@ bool Fsr4Upscaler::Upscale(const Inputs& in) {
     if (failed.load()) {
         return false;
     }
-    const bool new_context = context == nullptr || in.render_size.width != render_extent.width ||
+    const u32 flags = (in.hdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0u) |
+                      (in.depth_inverted ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0u);
+    const bool new_context = context == nullptr || flags != context_flags ||
+                             in.render_size.width != render_extent.width ||
                              in.render_size.height != render_extent.height ||
                              in.upscale_size.width != upscale_extent.width ||
                              in.upscale_size.height != upscale_extent.height;
     if (new_context) {
-        if (!CreateContext(in.render_size, in.upscale_size)) {
+        if (!CreateContext(in.render_size, in.upscale_size, flags)) {
             failed = true;
             return false;
         }
@@ -393,7 +421,7 @@ bool Fsr4Upscaler::Upscale(const Inputs& in) {
     dispatch.output = Resource(*output_image, OUTPUT_FORMAT, in.upscale_size,
                                FFX_API_RESOURCE_USAGE_UAV, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
     dispatch.jitterOffset = {in.jitter[0], in.jitter[1]};
-    dispatch.motionVectorScale = {1.0f, 1.0f};
+    dispatch.motionVectorScale = {in.motion_vector_scale[0], in.motion_vector_scale[1]};
     dispatch.renderSize = {in.render_size.width, in.render_size.height};
     dispatch.upscaleSize = {in.upscale_size.width, in.upscale_size.height};
     dispatch.enableSharpening = in.sharpen;
@@ -407,8 +435,7 @@ bool Fsr4Upscaler::Upscale(const Inputs& in) {
     dispatch.viewSpaceToMetersFactor = 1.0f;
     dispatch.flags = 0;
 
-    scheduler.RequestOutsideRenderPassOperationContext();
-    scheduler.Record([this, in, dispatch,
+    RecordOutside([this, in, dispatch,
                       output = *output_image](vk::CommandBuffer cmdbuf) {
         constexpr VkAccessFlags WRITES =
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
@@ -459,7 +486,7 @@ bool Fsr4Upscaler::Upscale(const Inputs& in) {
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, {}, {}, back);
     });
-    scheduler.InvalidateState();
+    InvalidateRecorded();
     return true;
 }
 

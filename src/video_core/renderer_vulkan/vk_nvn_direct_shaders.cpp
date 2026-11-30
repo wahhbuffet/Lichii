@@ -41,6 +41,22 @@ namespace Vulkan {
 
 namespace {
 
+// Lichii: Shader::StorageWriteExtent as the C desc carries it (nvn_direct_resolve_write_extent below)
+nvn_direct_write_extent ToDirectExtent(const Shader::StorageWriteExtent& e) {
+    nvn_direct_write_extent x{};
+    x.bounded = e.bounded;
+    x.guarded = e.guarded;
+    x.const_end = e.const_end;
+    x.guard_const = e.guard_const;
+    for (size_t i = 0; i < 3; ++i) {
+        x.local_stride[i] = e.local_stride[i];
+        x.group_stride[i] = e.group_stride[i];
+        x.guard_local_stride[i] = e.guard_local_stride[i];
+        x.guard_group_stride[i] = e.guard_group_stride[i];
+    }
+    return x;
+}
+
 using Shader::Ampere::Instruction;
 
 using Shader::Backend::SPIRV::RenderAreaLayout;
@@ -655,7 +671,8 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
              .cbuf_index = ssbo.cbuf_index,
              .cbuf_offset = ssbo.cbuf_offset,
              .is_written = ssbo.is_written,
-             .indirect_offset = ssbo.indirect_offset},
+             .indirect_offset = ssbo.indirect_offset,
+             .write_extent = ToDirectExtent(ssbo.write_extent)},
             ssbo.count);
     }
     for (const Shader::TextureBufferDescriptor& texbuf : info.texture_buffer_descriptors) {
@@ -763,3 +780,25 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
 } // namespace Vulkan
 
 #endif
+
+// Lichii: a dispatch's storage buffer write reach for NVN direct mode (vka_draw.c), the normal renderer's rule
+extern "C" uint64_t nvn_direct_resolve_write_extent(const nvn_direct_write_extent* e, const uint32_t block[3],
+                                                   const uint32_t* grid) {
+    if (!e || !e->bounded) {
+        return UINT64_MAX;
+    }
+    Shader::StorageWriteExtent x{.bounded = true, .guarded = e->guarded != 0, .const_end = e->const_end,
+                                 .guard_const = e->guard_const};
+    for (size_t i = 0; i < 3; ++i) {
+        x.local_stride[i] = e->local_stride[i];
+        x.group_stride[i] = e->group_stride[i];
+        x.guard_local_stride[i] = e->guard_local_stride[i];
+        x.guard_group_stride[i] = e->guard_group_stride[i];
+    }
+    std::optional<std::array<u32, 3>> g;
+    if (grid) {
+        g = std::array<u32, 3>{grid[0], grid[1], grid[2]};
+    }
+    const auto r = Shader::ResolveStorageWriteExtent(x, {block[0], block[1], block[2]}, g);
+    return r ? *r : UINT64_MAX;
+}
