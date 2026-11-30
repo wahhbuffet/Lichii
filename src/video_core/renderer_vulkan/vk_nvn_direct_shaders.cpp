@@ -779,8 +779,6 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
 
 } // namespace Vulkan
 
-#endif
-
 // Lichii: a dispatch's storage buffer write reach for NVN direct mode (vka_draw.c), the normal renderer's rule
 extern "C" uint64_t nvn_direct_resolve_write_extent(const nvn_direct_write_extent* e, const uint32_t block[3],
                                                    const uint32_t* grid) {
@@ -802,3 +800,5 @@ extern "C" uint64_t nvn_direct_resolve_write_extent(const nvn_direct_write_exten
     const auto r = Shader::ResolveStorageWriteExtent(x, {block[0], block[1], block[2]}, g);
     return r ? *r : UINT64_MAX;
 }
+
+#endif
