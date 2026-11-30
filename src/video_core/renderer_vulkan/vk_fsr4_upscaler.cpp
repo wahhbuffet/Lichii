@@ -205,10 +205,9 @@ bool Fsr4Upscaler::IsWanted(const Device& device) {
             device.GetAvailableExtensions().contains(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
         LOG_INFO(Render_Vulkan,
                  "FSR 4 (fsr4-vk community Vulkan port) can't run on {} ({}): {}; using FSR 3.1 "
-                 "(the driver {} VK_EXT_descriptor_buffer; buffer device addresses {})",
+                 "(the driver {} VK_EXT_descriptor_buffer)",
                  device.GetModelName(), device.GetDriverName(), support.reason,
-                 offered ? "offers" : "doesn't offer",
-                 device.IsBufferDeviceAddressSupported() ? "on" : "off");
+                 offered ? "offers" : "doesn't offer");
     }
     return support.model.has_value();
 #else
