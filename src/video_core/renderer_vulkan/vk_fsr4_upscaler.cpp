@@ -197,10 +197,18 @@ bool Fsr4Upscaler::IsWanted(const Device& device) {
     }
     const VideoCommon::Fsr4PortSupport support =
         VideoCommon::CheckFsr4Port(device.Fsr4PortDevice());
-    if (!support.model) {
+    // Once: NVN direct mode asks every frame.
+    static bool logged = false;
+    if (!support.model && !logged) {
+        logged = true;
+        const bool offered =
+            device.GetAvailableExtensions().contains(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
         LOG_INFO(Render_Vulkan,
-                 "FSR 4 (fsr4-vk community Vulkan port) can't run on {} ({}): {}; using FSR 3.1",
-                 device.GetModelName(), device.GetDriverName(), support.reason);
+                 "FSR 4 (fsr4-vk community Vulkan port) can't run on {} ({}): {}; using FSR 3.1 "
+                 "(the driver {} VK_EXT_descriptor_buffer; buffer device addresses {})",
+                 device.GetModelName(), device.GetDriverName(), support.reason,
+                 offered ? "offers" : "doesn't offer",
+                 device.IsBufferDeviceAddressSupported() ? "on" : "off");
     }
     return support.model.has_value();
 #else
