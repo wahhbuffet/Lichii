@@ -504,6 +504,9 @@ int NvnDirectShaders::Translate(void* context, const nvn_direct_shader_source* s
 void NvnDirectShaders::Free(void*, nvn_direct_shader* shader) {
     std::free(shader->spirv);
     std::free(shader->descs);
+    std::free(shader->pool_code);
+    shader->pool_code = nullptr;
+    shader->pool_words = 0;
     shader->spirv = nullptr;
     shader->descs = nullptr;
     shader->spirv_words = 0;
@@ -664,7 +667,9 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
     if (profile.support_descriptor_aliasing) {
         binding += static_cast<u32>(info.constant_buffer_descriptors.size()) - cbuf_slots;
     }
+    std::vector<u32> storage_bindings; // by storage buffer index, as handle programs name them
     for (const Shader::StorageBufferDescriptor& ssbo : info.storage_buffers_descriptors) {
+        storage_bindings.push_back(binding);
         add({.kind = NVN_DIRECT_DESC_STORAGE,
              .vk_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
              .count = 1,
@@ -775,6 +780,32 @@ void NvnDirectShaders::TranslateStage(const nvn_direct_shader_source& source,
     }
     shader.ssbo_align = static_cast<u32>(host_info.min_ssbo_alignment);
     shader.uses_render_area = info.uses_render_area ? 1 : 0;
+
+    // Lichii: the pool image handles, their storage reads by binding (vka_draw.c pool_unscale)
+    std::vector<u32> pool_code;
+    for (std::vector<u32> code : info.pool_image_programs) {
+        for (size_t pc = 0; pc < code.size();) {
+            const auto op{static_cast<Shader::HandleOp>(code[pc++])};
+            if (op == Shader::HandleOp::Storage && pc < code.size()) {
+                code[pc] = code[pc] < storage_bindings.size() ? storage_bindings[code[pc]] : ~0U;
+            }
+            const bool two{op == Shader::HandleOp::Cbuf};
+            const bool one{op == Shader::HandleOp::Immediate || op == Shader::HandleOp::CbufDynamic ||
+                           op == Shader::HandleOp::Storage || op == Shader::HandleOp::Tee ||
+                           op == Shader::HandleOp::Load};
+            pc += two ? 2 : one ? 1 : 0;
+        }
+        pool_code.push_back(static_cast<u32>(code.size()));
+        pool_code.insert(pool_code.end(), code.begin(), code.end());
+    }
+    if (!pool_code.empty()) {
+        shader.pool_code = static_cast<u32*>(std::malloc(pool_code.size() * sizeof(u32)));
+        if (!shader.pool_code) {
+            throw Shader::RuntimeError("Out of memory");
+        }
+        std::memcpy(shader.pool_code, pool_code.data(), pool_code.size() * sizeof(u32));
+        shader.pool_words = static_cast<u32>(pool_code.size());
+    }
 }
 
 } // namespace Vulkan
@@ -799,6 +830,25 @@ extern "C" uint64_t nvn_direct_resolve_write_extent(const nvn_direct_write_exten
     }
     const auto r = Shader::ResolveStorageWriteExtent(x, {block[0], block[1], block[2]}, g);
     return r ? *r : UINT64_MAX;
+}
+
+// Lichii: a pool image's handle for a dispatch (vka_draw.c pool_unscale), the normal renderer's evaluator
+extern "C" int nvn_direct_eval_handle(const uint32_t* code, uint32_t words, nvn_direct_handle_read read,
+                                      void* ctx, uint32_t* handle) {
+    bool ok = true;
+    const auto word = [&](int storage, u32 index, u32 offset) -> u32 {
+        u32 w = 0;
+        ok = ok && read(ctx, storage, index, offset, &w) != 0;
+        return w;
+    };
+    const auto r = Shader::EvaluateHandleProgram(
+        std::span<const u32>{code, words}, [&](u32 index, u32 offset) { return word(0, index, offset); },
+        [&](u32 binding, u32 offset) { return word(1, binding, offset); });
+    if (!r || !ok) {
+        return 0;
+    }
+    *handle = *r;
+    return 1;
 }
 
 #endif

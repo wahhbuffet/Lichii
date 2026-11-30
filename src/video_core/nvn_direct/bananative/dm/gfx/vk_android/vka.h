@@ -397,7 +397,9 @@ int vka_tex_id_target(int id);                      // the NVN target texture ID
 int vka_tex_id_pending(int id);                     // texture ID id is registered and its image is not made yet (its first use records commands)
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout, int *scaled);   // the same on the recording thread, through a memo (DM_VK_TEX_MEMO); *scaled: its image is (vka_img.scaled)
 int vka_tex_id_pending_rec(int id, uint8_t dim);
-int vka_tex_id_storage_pending(int id);            // texture ID id's image exists without storage use and would be remade with it at its next storage binding (a draw ends its pass first)
+int vka_tex_pool_scaled(void);                     // Lichii: an image registration in the pool is kept scaled (DM_VK_SCALE_IMG)
+void vka_tex_pool_unscale(VkCommandBuffer cb, uint64_t key, const int *ids, int n);   // the images of texture IDs ids made at their own size, every such one when n < 0: shader key uses the image pool (outside a pass)
+int vka_tex_id_storage_pending(int id, int keep_scaled);            // texture ID id's image exists without storage use and would be remade with it at its next storage binding (a draw ends its pass first)
 VkFormat vka_tex_id_buffer(int id, int storage, uint64_t *addr, uint64_t *bytes, uint32_t *texel);   // Lichii: texture ID id's storage as a texel buffer and its Vulkan format (VK_FORMAT_UNDEFINED = none)
 void vka_tbuf_retire(uint64_t fence);               // Lichii: the texel buffer views made since the last call belong to fence (vka_draw.c tbuf_view)
 VkSampler vka_samp_id_rec(int id);
@@ -422,8 +424,11 @@ typedef struct vka_shader {
     vka_span loop_guard;                // Lichii: a recompiled shader's loop guard word (static memory; none when it has no loops)
     uint16_t scale_tex_binding;         // Lichii: a recompiled shader's first texture binding and that texture's bit in the render scale's push constants
     uint8_t scale_tex_bit, scale_tex_bits;   // (nvn_direct.h nvn_direct_scale_texture_bit; scale_tex_bits 0: no textures)
+    uint16_t scale_img_binding;         // Lichii: the same for its first image binding (RescalingPass's image bits; scale_img_bits 0: no images)
+    uint8_t scale_img_bit, scale_img_bits;
     uint8_t gs_in;                      // Lichii: a recompiled geometry shader's input primitive (nvn_recompile.c vka_rc_gs_input), 0 for the other stages
     void *wext;                         // Lichii: a recompiled compute shader's written storage buffers' reach (nvn_recompile.c vka_rc_write_extent), NULL none
+    uint32_t *pool_code, pool_words;    // Lichii: its image pool handles (nvn_direct_shader.pool_code), none when pool_words is 0
 } vka_shader;
 // by NVN stage; bad: stages whose shader is refused (bit = NVN stage) or VKA_BAD_MISSING (their draws are skipped). Lichii: depth, recompiled shaders' depth mode
 // (1 + gl_depth: the pre-rasterization stages are translated for one, vka_rc_shader; 0: any)

@@ -478,12 +478,12 @@ static dmsh_vk_bind* rc_binds(const nvn_direct_shader* o, int st, const rc_contr
 // Records: magic, size of the rest, slot, the shader key and the pixel shader's per-primitive inputs it was made for, gl_depth, per-primitive outputs,
 // vertex input types, the nvn_direct_shader fields, c1's size, the rc_control's size, descriptors, SPIR-V, rc_control, c1. Lichii: also "LRCS" records, the header
 // alone (key set, the rest 0): a shader translated speculatively (spec_main) in an earlier run, not done again
-#define RC_FILE_MAGIC 0x3643524cu   // "LRC6"
+#define RC_FILE_MAGIC 0x3743524cu   // "LRC7" (Lichii: + the pool image handle programs, after the SPIR-V)
 #define RC_REC_MAGIC 0x5243524cu    // "LRCR"
 #define RC_SPEC_MAGIC 0x5343524cu   // "LRCS"
-typedef struct { uint32_t magic, size; uint64_t slot, key; uint32_t prim_inputs; int32_t gl_depth; uint32_t prim; uint64_t vin_types; uint32_t local[3], shared, input_mask, output_mask, ssbo_align, uses_render_area, desc_count, spirv_words, c1_len, ctl_len; } rc_rec;
-static size_t rc_rec_rest(const rc_rec* r) { return (size_t)r->desc_count * sizeof(nvn_direct_shader_desc) + (size_t)r->spirv_words * 4 + r->ctl_len + r->c1_len; }
-static const rc_control* rc_rec_control(const rc_rec* r) { return (const rc_control*)((const uint8_t*)r + sizeof *r + (size_t)r->desc_count * sizeof(nvn_direct_shader_desc) + (size_t)r->spirv_words * 4); }
+typedef struct { uint32_t magic, size; uint64_t slot, key; uint32_t prim_inputs; int32_t gl_depth; uint32_t prim; uint64_t vin_types; uint32_t local[3], shared, input_mask, output_mask, ssbo_align, uses_render_area, desc_count, spirv_words, c1_len, ctl_len, pool_words; } rc_rec;
+static size_t rc_rec_rest(const rc_rec* r) { return (size_t)r->desc_count * sizeof(nvn_direct_shader_desc) + ((size_t)r->spirv_words + r->pool_words) * 4 + r->ctl_len + r->c1_len; }
+static const rc_control* rc_rec_control(const rc_rec* r) { return (const rc_control*)((const uint8_t*)r + sizeof *r + (size_t)r->desc_count * sizeof(nvn_direct_shader_desc) + ((size_t)r->spirv_words + r->pool_words) * 4); }
 static rc_map g_disk;      // slot -> rc_rec + its descriptors, SPIR-V, control section and c1 (malloc'd, kept)
 static rc_map g_spec_done; // key -> 1: translated speculatively in an earlier run or this one
 static FILE* g_disk_f; static int g_disk_state;   // 0 not opened, 1 open, -1 none
@@ -541,6 +541,7 @@ static int disk_get(uint64_t slot, nvn_direct_shader* o, uint64_t* vin_types, in
     memset(o, 0, sizeof *o);
     o->descs = (nvn_direct_shader_desc*)(m + sizeof *r); o->desc_count = r->desc_count;
     o->spirv = (uint32_t*)(m + sizeof *r + (size_t)r->desc_count * sizeof(nvn_direct_shader_desc)); o->spirv_words = r->spirv_words;
+    o->pool_code = r->pool_words ? o->spirv + r->spirv_words : NULL; o->pool_words = r->pool_words;
     memcpy(o->local, r->local, sizeof o->local); o->shared = r->shared; o->input_mask = r->input_mask; o->output_mask = r->output_mask; o->ssbo_align = r->ssbo_align; o->uses_render_area = r->uses_render_area;
     o->per_primitive_outputs = r->prim;
     *vin_types = r->vin_types; *gl_depth = r->gl_depth; *prim = r->prim;
@@ -549,11 +550,11 @@ static int disk_get(uint64_t slot, nvn_direct_shader* o, uint64_t* vin_types, in
 }
 static void disk_put(uint64_t slot, uint64_t key, uint32_t prim_inputs, const nvn_direct_shader* o, uint64_t vin_types, int gl_depth, const rc_control* control, const uint8_t* c1, uint32_t c1_len) {
     rc_rec r = {RC_REC_MAGIC, 0, slot, key, prim_inputs, gl_depth, o->per_primitive_outputs, vin_types, {o->local[0], o->local[1], o->local[2]}, o->shared, o->input_mask, o->output_mask, o->ssbo_align,
-                o->uses_render_area, o->desc_count, (uint32_t)o->spirv_words, c1_len, (uint32_t)rc_control_bytes(control)};
+                o->uses_render_area, o->desc_count, (uint32_t)o->spirv_words, c1_len, (uint32_t)rc_control_bytes(control), o->pool_words};
     r.size = (uint32_t)(sizeof r + rc_rec_rest(&r));
     pthread_mutex_lock(&g_mu); disk_open();
     if (g_disk_f) {
-        fwrite(&r, sizeof r, 1, g_disk_f); fwrite(o->descs, sizeof *o->descs, o->desc_count, g_disk_f); fwrite(o->spirv, 4, o->spirv_words, g_disk_f);
+        fwrite(&r, sizeof r, 1, g_disk_f); fwrite(o->descs, sizeof *o->descs, o->desc_count, g_disk_f); fwrite(o->spirv, 4, o->spirv_words, g_disk_f); if (o->pool_words) fwrite(o->pool_code, 4, o->pool_words, g_disk_f);
         fwrite(control, 1, rc_control_bytes(control), g_disk_f); if (c1_len) fwrite(c1, 1, c1_len, g_disk_f); fflush(g_disk_f);
     }
     pthread_mutex_unlock(&g_mu);
@@ -631,6 +632,12 @@ static void rc_make(rc_shader* r, uint64_t key, const nvn_direct_shader* o, cons
     for (unsigned k = 0; k < o->desc_count; k++) if (o->descs[k].kind == NVN_DIRECT_DESC_TEXTURE) {   // (the descriptors' order is RescalingPass's texture order)
         r->sh->scale_tex_binding = o->descs[k].binding; r->sh->scale_tex_bit = (uint8_t)nvn_direct_scale_texture_bit((uint32_t)r->st);
         r->sh->scale_tex_bits = (uint8_t)nvn_direct_scale_texture_bits((uint32_t)r->st); break; }
+    for (unsigned k = 0; k < o->desc_count; k++) if (o->descs[k].kind == NVN_DIRECT_DESC_IMAGE) {   // (RescalingPass's image order: IsImageScaled)
+        r->sh->scale_img_binding = o->descs[k].binding; r->sh->scale_img_bit = (uint8_t)nvn_direct_scale_image_bit((uint32_t)r->st);
+        r->sh->scale_img_bits = (uint8_t)nvn_direct_scale_image_bits((uint32_t)r->st); break; }
+    if (o->pool_words && (r->sh->pool_code = malloc(o->pool_words * 4u))) {   // Lichii: its pool images' handles (vka_draw.c pool_unscale)
+        memcpy(r->sh->pool_code, o->pool_code, o->pool_words * 4u); r->sh->pool_words = o->pool_words;
+    }
     {   // Lichii: written storage buffers' reach (the normal renderer's StorageWriteExtent), for vka_draw.c's GPU-write marks of a dispatch
         unsigned n = 0; for (unsigned k = 0; k < o->desc_count; k++) n += o->descs[k].kind == NVN_DIRECT_DESC_STORAGE && o->descs[k].is_written && o->descs[k].write_extent.bounded;
         rc_wext* w = n && r->st == 5 ? malloc(sizeof *w + n * sizeof w->e[0]) : NULL;

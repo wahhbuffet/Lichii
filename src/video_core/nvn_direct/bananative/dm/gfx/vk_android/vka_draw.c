@@ -294,6 +294,12 @@ static struct { typeof(g_scale_push) p; int valid; } g_scale_pushed;
 // Lichii: the render area pushed last (nvn_direct.h NVN_DIRECT_RENDER_AREA_OFFSET), for draws whose shaders read it (VKA_F_RENDER_AREA)
 static struct { float a[4]; int valid; } g_area_pushed;
 _Static_assert(sizeof g_scale_push == NVN_DIRECT_SCALE_PUSH_SIZE && offsetof(typeof(g_scale_push), img) == NVN_DIRECT_SCALE_IMAGES_OFFSET && offsetof(typeof(g_scale_push), down) == NVN_DIRECT_SCALE_DOWN_FACTOR_OFFSET, "RescalingLayout");
+// Lichii: a shader image binding's storage argument for vka_tex_id_view: 2 keeps a scaled image scaled (a binding the shader only reads, with its bit in
+// RescalingPass's image bits, which scale its coordinates), as the normal renderer keeps unwritten images (vk_compute_pipeline.cpp: written ones are scaled down);
+// 1 makes it its own size (vka_tex.c img_unscale). DM_VK_SCALE_IMG (default 1; 0 drops every such image, as before)
+static int img_storage(const vka_shader *sh, const vka_res *r) {
+    return sh && !(r->flags & DMSH_VK_BF_RW) && r->binding >= sh->scale_img_binding && r->binding - sh->scale_img_binding < sh->scale_img_bits && VKA_ENV("DM_VK_SCALE_IMG", 1) ? 2 : 1;
+}
 // Clears waiting for the pass of their targets (vka_rp_clear), in order: the next draw over the same targets opens its pass with them (loadOp CLEAR, or vkCmdClearAttachments),
 // anything else does them outside a pass first (pc_flush), as before
 enum { NPC = 16 };
@@ -1757,7 +1763,9 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
             VkImageView v = VK_NULL_HANDLE; VkSampler s = VK_NULL_HANDLE; VkImageLayout lay = VK_IMAGE_LAYOUT_GENERAL;
             if (r[i].desc != VK_DESCRIPTOR_TYPE_SAMPLER) {
                 int tid = (r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) ? r[i].tid : 0, scaled = 0;
-                if (tid) v = vka_tex_id_view_rec(tid, g_cb, r[i].dim, storage, &lay, &scaled);
+                if (tid) v = vka_tex_id_view_rec(tid, g_cb, r[i].dim, storage ? img_storage(sh, &r[i]) : 0, &lay, &scaled);
+                if (scaled && storage && r[i].binding >= sh->scale_img_binding && r[i].binding - sh->scale_img_binding < sh->scale_img_bits) {   // (kept scaled: img_storage)
+                    unsigned b = sh->scale_img_bit + r[i].binding - sh->scale_img_binding; g_scale_push.img[b >> 5] |= 1u << (b & 31); }
                 if (scaled && r[i].what == VKA_R_TEX && r[i].binding >= sh->scale_tex_binding && r[i].binding - sh->scale_tex_binding < sh->scale_tex_bits) {   // (the render scale: RescalingPass's bit)
                     unsigned b = sh->scale_tex_bit + r[i].binding - sh->scale_tex_binding; g_scale_push.tex[b >> 5] |= 1u << (b & 31); }
                 // A 2D texture in a 3D or cube slot: what the game leaves bound where a shader's branch does not sample (DKB's materials keep a 1x1 2D texture in their volume slot 12).
@@ -1934,6 +1942,7 @@ static int stage_bind(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int
 // (no dynamic offsets). lay: the layout every set of the bind point was last bound with; a draw or dispatch with another layout forgets them (sets 1.. are disturbed by an incompatible set 0 push or bind).
 // vka_dyn_invalidate forgets them too: a new command buffer or part, and every helper pass that binds sets or a pipeline of its own (compute VRS, nanscan, FSR, DLSS, the stencil clear)
 static struct { VkPipelineLayout lay; VkDescriptorSet fs, pool; } g_bs[2];
+static void pool_unscale(const vka_dstate *d, vka_shader *sh, int st);
 static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, VkPipelineBindPoint bp, c0_at *c0) {
     g_w.n = 0;
     const int bc = bp == VK_PIPELINE_BIND_POINT_COMPUTE, skip = VKA_ENV("DM_VK_SET_SKIP", 0);
@@ -1974,7 +1983,8 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
         if (!skip || g_bs[bc].fs != fs) { vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, VKA_SET_FS, 1, &fs, 0, NULL); g_bs[bc].fs = fs; }
     }
     if (g_prof) g_ps[2] += cntvct() - t2_;
-    if (any_pool && bp == VK_PIPELINE_BIND_POINT_COMPUTE && vka_tex_lazy_pending()) vka_tex_lazy_make(g_cb);   // (Lichii: as make_images does for draws; no pass is open)
+    if (any_pool && bp == VK_PIPELINE_BIND_POINT_COMPUTE && vka_tex_lazy_pending()) vka_tex_lazy_make(g_cb);
+    if ((any_pool & 2) && bp == VK_PIPELINE_BIND_POINT_COMPUTE && vka_tex_pool_scaled()) { if (sh[5]) pool_unscale(d, sh[5], 5); else vka_tex_pool_unscale(g_cb, 0, NULL, -1); }   // (Lichii: as make_images does for draws; no pass is open)
     if (any_pool) { VkDescriptorSet ps = vka_bindless_set(); if (ps) { if (!skip || g_bs[bc].pool != ps) { vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, 1, 1, &ps, 0, NULL); g_bs[bc].pool = ps; } } else VRED_ONCE("a shader reads the texture pool and there is no pool set"); }
     if (vka_scale_on()) {   // the render scale's push constants (Lichii's RescalingLayout): every layout has them while it scales (vka_pso.c pipe_layout)
         g_scale_push.down = bp == VK_PIPELINE_BIND_POINT_GRAPHICS && R.scaled ? (float)(1u << vka_scale_shift) / (float)vka_scale_up : 1.0f;
@@ -1994,18 +2004,60 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
     }
     return 1;
 }
+// Lichii: a pool image handle program's reads (nvn_direct_eval_handle): constant buffer words as the walk reads them, storage words from the walk's buffers
+typedef struct { const vka_bstate *s; int st; const vka_shader *sh; const vka_res *r; int nr; int fs; uint32_t fi, fo; int have_c0; uint8_t c0[DMSH_DRV_SIZE]; } pool_rd;   // f*: the read that failed (DM_VK_BURST_LOG)
+static int pool_read(void *ctx, int storage, uint32_t index, uint32_t off, uint32_t *w) {
+    pool_rd *p = ctx; p->fs = storage; p->fi = index; p->fo = off;
+    if (storage) {
+        for (int i = 0; i < p->nr; i++) if (p->r[i].what == VKA_R_BUF && p->r[i].binding == index)
+            return (!p->r[i].size || off + 4ull <= p->r[i].size) && cpu_read(p->r[i].addr + off, w, 4);
+        return 0;
+    }
+    if (index == 0 && p->st == 5 && p->sh->nvn2_control) {   // NVN2 compute's c[0] as its dispatch binds it (vka_rc_cs_c0)
+        if (off + 4ull > DMSH_DRV_SIZE) return 0;
+        if (!p->have_c0) { vka_rc_cs_c0(p->sh, p->s, p->c0); p->have_c0 = 1; }
+        memcpy(w, p->c0 + off, 4); return 1;
+    }
+    if (index == 2) { *w = (uint32_t)(vka_c2_handle(p->s, p->st, off & ~7u) >> (off & 4) * 8); return 1; }   // (the driver's handle tables)
+    if (index >= 3 && index < 19) { const vka_range *u = &p->s->ubo[p->st][index - 3]; return u->addr && (!u->size || off + 4ull <= u->size) && cpu_read(u->addr + off, w, 4); }
+    return 0;
+}
+// Lichii (DM_VK_SCALE_IMG): before stage st's shader uses the image pool, the images it reaches there made at their own size (it writes them at that size, and reads them
+// with no scale bit), from its handle programs for this draw or dispatch; every scaled pool image when one can't be computed (vka_tex.c vka_tex_pool_unscale)
+static void pool_unscale(const vka_dstate *d, vka_shader *sh, int st) {
+    int ids[16], n = sh->pool_words ? 0 : -1, prog = 0; uint32_t h, at = 0, alen = 0; char why[96] = "no handle programs (a shader translated before them)";
+    static pool_rd p; p = (pool_rd){&d->b, st, sh, g_wk.r[st], g_wk.n[st] > 0 ? g_wk.n[st] : 0, 0, 0, 0, 0, {0}};   // (static: c0 is large; the recording thread only)
+    for (uint32_t pc = 0; n >= 0 && pc < sh->pool_words; prog++) {
+        uint32_t len = sh->pool_code[pc++];
+        if (!len || pc + len > sh->pool_words) { n = -1; snprintf(why, sizeof why, "handle %d not computable for a dispatch", prog); }
+        else if (!nvn_direct_eval_handle(sh->pool_code + pc, len, pool_read, &p, &h)) {
+            n = -1; at = pc; alen = len; snprintf(why, sizeof why, "handle %d: no %s %u + %#x", prog, p.fs ? "storage buffer binding" : "constant buffer c", p.fi, p.fo); }
+        else if (h & 0xfffff) {   // (ID 0: no image, as the walk takes it; the pool's entry 0 is never written)
+            int id = (int)(h & 0xfffff), dup = 0; for (int k = 0; k < n; k++) dup |= ids[k] == id;
+            if (!dup && n == 16) { n = -1; snprintf(why, sizeof why, "more than 16 images"); } else if (!dup) ids[n++] = id; }
+        pc += len;
+    }
+    if (n < 0 && VKA_ENV("DM_VK_BURST_LOG", 0)) {   // (once a shader)
+        static uint64_t seen[64]; static int nseen; int known = 0; for (int k = 0; k < nseen; k++) known |= seen[k] == sh->key;
+        if (!known && nseen < 64) { seen[nseen++] = sh->key; char code[300] = ""; int o = 0;   // (the program's words: shader_info.h HandleOp)
+            for (uint32_t k = 0; k < alen && o < (int)sizeof code - 12; k++) o += snprintf(code + o, sizeof code - o, " %x", sh->pool_code[at + k]);
+            VLOG("render scale: shader %016llx: its image pool handles not computed (%s): every pool image made at its own size; program%s", (unsigned long long)sh->key, why, code); }
+    }
+    vka_tex_pool_unscale(g_cb, sh->key, ids, n);
+}
 // Images first used by a draw (from the walk, walk_all), or remade with storage use (vka_tex.c img_storage_upgrade): dry = only whether there is one
 static int make_images(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int dry) {
-    (void)d; int any = 0;
+    int any = 0;
     for (int st = 0; st < VKA_NSTAGE; st++) {
         if (!sh[st]) continue;
         const vka_res *r = g_wk.r[st];
         for (int i = 0; i < g_wk.n[st]; i++) if ((r[i].what == VKA_R_TEX || r[i].what == VKA_R_IMG) && r[i].tid
-                                                 && (vka_tex_id_pending_rec(r[i].tid, r[i].dim) || (r[i].what == VKA_R_IMG && vka_tex_id_storage_pending(r[i].tid)))) {   // (an image remade with storage use copies its content: outside the pass)
+                                                 && (vka_tex_id_pending_rec(r[i].tid, r[i].dim) || (r[i].what == VKA_R_IMG && vka_tex_id_storage_pending(r[i].tid, img_storage(sh[st], &r[i]) == 2)))) {   // (an image remade with storage use copies its content: outside the pass)
             any = 1; if (dry) return 1;
-            vka_tex_id_view(r[i].tid, g_cb, r[i].dim, r[i].what == VKA_R_IMG, NULL);
+            vka_tex_id_view(r[i].tid, g_cb, r[i].dim, r[i].what == VKA_R_IMG ? img_storage(sh[st], &r[i]) : 0, NULL);
         }
         if (g_wk.pool[st] && vka_tex_lazy_pending()) { any = 1; if (dry) return 1; vka_tex_lazy_make(g_cb); }   // (Lichii: the pool read by index: every ID's image first)
+        if ((g_wk.pool[st] & 2) && vka_tex_pool_scaled()) { any = 1; if (dry) return 1; pool_unscale(d, sh[st], st); }   // (Lichii: images by index, not scaled: vka_tex.c)
     }
     return any;
 }

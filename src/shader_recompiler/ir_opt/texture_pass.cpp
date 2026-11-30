@@ -1091,6 +1091,8 @@ constexpr u32 HANDLE_TABLE_SIZE = 64;
 
 
 thread_local const IR::Program* g_program{};
+// Lichii: the pass's Info::pool_image_programs
+thread_local std::vector<std::vector<u32>>* g_pool_image_programs{};
 thread_local std::optional<Dominance> g_dominance;
 
 std::optional<u32> TryGetConstant(IR::Value& value, Environment& env) {
@@ -1275,6 +1277,22 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
                 .has_secondary = false,
                 .pool = true,
             };
+            if (storage_image && g_pool_image_programs != nullptr && g_handle_programs != nullptr) {
+                // Lichii: its handle for each dispatch where computable, so that NVN direct mode
+                // takes only the image it writes off the render scale (vka_draw.c pool_unscale)
+                std::vector<u32> code;
+                int budget = 4096;
+                g_handle_failure = IR::Opcode::Void;
+                if (BuildHandleProgram(inst.Arg(0), code, budget, block)) {
+                    TrimTrailingTees(code);
+                } else {
+                    code.clear();
+                }
+                auto& programs{*g_pool_image_programs};
+                if (std::ranges::find(programs, code) == programs.end()) {
+                    programs.push_back(std::move(code));
+                }
+            }
         } else {
             // Read from a storage buffer (a handle table): computed for each draw.
             std::vector<u32> code;
@@ -1613,9 +1631,11 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     TextureInstVector to_replace;
     g_handle_programs = &program.info.handle_programs;
     g_program = &program;
+    g_pool_image_programs = &program.info.pool_image_programs;
     g_dominance.reset();
     SCOPE_EXIT {
         g_program = nullptr;
+        g_pool_image_programs = nullptr;
         g_dominance.reset();
     };
     for (IR::Block* const block : program.post_order_blocks) {

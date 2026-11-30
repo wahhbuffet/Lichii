@@ -420,6 +420,9 @@ struct Info {
     /// Texture handles the shader reads from storage buffers, as programs over constant buffer
     /// and storage buffer words (see EvaluateHandleProgram), evaluated for each draw.
     std::vector<std::vector<u32>> handle_programs;
+    /// Lichii, NVN direct mode: the handle of each storage image instruction reading the image
+    /// pool, as handle programs (once each); an empty one is not computable for a dispatch.
+    std::vector<std::vector<u32>> pool_image_programs;
     ImageDescriptors image_descriptors;
 
     bool operator==(const Info&) const = default;

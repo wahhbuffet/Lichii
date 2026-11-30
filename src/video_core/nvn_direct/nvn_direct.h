@@ -129,6 +129,11 @@ typedef struct nvn_direct_shader_desc {
 /// Lichii: the bytes a dispatch's stores can reach past the storage buffer's pointer (block: the workgroup size; grid NULL: an
 /// indirect dispatch), UINT64_MAX when not known (vk_nvn_direct_shaders.cpp, Shader::ResolveStorageWriteExtent)
 uint64_t nvn_direct_resolve_write_extent(const nvn_direct_write_extent* extent, const uint32_t block[3], const uint32_t* grid);
+/// Lichii: a word a handle program reads: a constant buffer's (storage 0: c[index] + offset) or a
+/// storage buffer's (storage 1: binding index); 0 when it can't be read
+typedef int (*nvn_direct_handle_read)(void* ctx, int storage, uint32_t index, uint32_t offset, uint32_t* word);
+/// Lichii: runs one program of nvn_direct_shader.pool_code; 0 when a read failed or it is malformed
+int nvn_direct_eval_handle(const uint32_t* code, uint32_t words, nvn_direct_handle_read read, void* ctx, uint32_t* handle);
 
 /// A translated stage. Everything is allocated by the translator and given back with shader_free.
 typedef struct nvn_direct_shader {
@@ -142,6 +147,11 @@ typedef struct nvn_direct_shader {
     uint32_t per_primitive_outputs; ///< mesh: generic outputs written per primitive
     uint32_t ssbo_align;       ///< storage buffers are bound at their address rounded down to this
     uint32_t uses_render_area; ///< graphics: reads the render area (NVN_DIRECT_RENDER_AREA_OFFSET)
+    /// Lichii: the handles of its storage images in the image pool, one program each as
+    /// {words, program} (Shader::Info::pool_image_programs; a storage read names its binding);
+    /// words 0: one not computable for a dispatch
+    uint32_t* pool_code;
+    uint32_t pool_words;
     char error[256];           ///< why it was not translated
 } nvn_direct_shader;
 

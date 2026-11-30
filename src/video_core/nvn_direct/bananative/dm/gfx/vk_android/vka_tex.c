@@ -2252,8 +2252,14 @@ static int img_storage_upgrade(vka_img *im, VkCommandBuffer cb) {
     if (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) return 1;
     if (!cb || !storage_able(im) || im->holds) return 0;
     tex_t t = {0}; t.serial = im->serial; t.mem = im->mem; t.d = im->d; t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; t.L = im->L;
+    g_swant = im->scaled;   // (Lichii: the same size; a scaled image reaches here kept scaled, DM_VK_SCALE_IMG)
     vka_img *n = img_create(&t, &im->f, im->base);
+    g_swant = 0;
     if (!n) return 0;
+    if (n->scaled != im->scaled) {   // (storage use refused the render scale: made at its own size first, then upgraded)
+        g_img_bytes -= n->bytes; img_destroy(n);
+        return img_unscale(im, cb, "storage use at the render scale") && !im->scaled ? img_storage_upgrade(im, cb) : 0;
+    }
     if (!(n->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {   // the format's image limits refuse storage at this shape
         VRED("texture serial %llu %ux%u VkFormat %d: bound as a shader image, but the driver has no storage use for it at this shape: its writes go nowhere", (unsigned long long)im->serial, im->w, im->h, im->f.vk);
         g_img_bytes -= n->bytes; img_destroy(n); im->no_storage = 1; return 0; }
@@ -2316,7 +2322,7 @@ static int img_unscale(vka_img *im, VkCommandBuffer cb, const char *why) {
     vka_after(vka_fence_last() + 1, img_destroy, n);   // (after the submission being recorded, which may hold commands that read it)
     atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
     unsigned nid = redirty_ids(im);
-    if (g_unscaled++ < 16) VLOG("render scale: texture serial %llu %ux%u layers %u format %#x flags %#x made at its own size again (%ux%u before) for %s (frame %llu, %u texture IDs written again)",
+    if (g_unscaled++ < 16 || VKA_ENV("DM_VK_BURST_LOG", 0)) VLOG("render scale: texture serial %llu %ux%u layers %u format %#x flags %#x made at its own size again (%ux%u before) for %s (frame %llu, %u texture IDs written again)",
                                 (unsigned long long)im->serial, im->w, im->h, im->layers, im->d.format, im->d.flags, ow, oh, why, (unsigned long long)vka_frame(), nid);
     return 1;
 }
@@ -2335,6 +2341,7 @@ static int treg_dead(int id, const treg_ent *e) {
     if (dead) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("texture ID %d (serial %llu, storage %p): its pool %p was finalized after the registration: null view", id, (unsigned long long)e->t.serial, (void *)e->t.mem, (const void *)e->t.pool); }
     return dead;
 }
+static _Atomic int g_pool_scaled;   // Lichii: an image registration was kept scaled (write_tex, DM_VK_SCALE_IMG)
 static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDescriptorImageInfo *ii, int make) {   // caller holds g_tmu; it is let go while the image is made
     treg_ent ent = g_treg[id], *e = &ent;
     if (!make && !map_get(e->t.serial)) {   // (no image yet: made at its first use)
@@ -2352,7 +2359,9 @@ static void write_tex(int id, VkCommandBuffer cb, VkWriteDescriptorSet *w, VkDes
     g_first_sampled = 0;
     nvn_pool_use(0);
     // (img_storage_upgrade runs without nvn_pool_use: it copies image to image and never reads the storage)
-    if (im && e->img && im->scaled) vka_tex_unscale(im, cb, "a shader image");
+    if (im && e->img && im->scaled) {   // (Lichii, DM_VK_SCALE_IMG: kept scaled until a shader reads the image pool by index, vka_tex_pool_unscale; a binding that writes it unscales it)
+        if (VKA_ENV("DM_VK_SCALE_IMG", 1)) atomic_store(&g_pool_scaled, 1); else vka_tex_unscale(im, cb, "a shader image in the pool table");
+    }
     if (im && e->img && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (shaders write it: memory of its own first)
     if (im && e->img && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); img_storage_upgrade(im, cb); pthread_mutex_unlock(&g_tmu); }
     VkImageView view = im && (!e->img || (im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) ? view_of(e, im, -1, e->img) : VK_NULL_HANDLE;   // (a shader image without storage use: unbound)
@@ -2446,7 +2455,7 @@ static VkImageView id_view(int id, VkCommandBuffer cb, uint8_t dim, int storage,
     int vt = dim_view_type(dim);
     if (vt < 0) return VK_NULL_HANDLE;
     if (((dim & DMSH_VK_DIM_MS) != 0) != (im->samples > 1)) return VK_NULL_HANDLE;
-    if (storage && im->scaled) vka_tex_unscale(im, cb, "a shader image");   // (vka_tex_id_storage_pending ended the pass)
+    if (storage == 1 && im->scaled) vka_tex_unscale(im, cb, "a shader image");   // (vka_tex_id_storage_pending ended the pass; 2: a read-only binding the shader scales, kept scaled)
     if (storage && im->m.z) { pthread_mutex_lock(&g_tmu); img_own(im, cb); pthread_mutex_unlock(&g_tmu); }   // (a shader image: memory of its own before the draw writes it; vka_tex_id_storage_pending ended the pass)
     if (!storage && im->m.size >= big_min()) { pthread_mutex_lock(&g_tmu); im->nsamp++; pthread_mutex_unlock(&g_tmu); }   // (DM_VK_BIGIMG_MB: bound for sampling)
     if (storage && !(im->usage & VK_IMAGE_USAGE_STORAGE_BIT)) { pthread_mutex_lock(&g_tmu); int ok = img_storage_upgrade(im, cb); pthread_mutex_unlock(&g_tmu); if (!ok) return VK_NULL_HANDLE; }
@@ -2556,10 +2565,47 @@ VkFormat vka_tex_id_buffer(int id, int storage, uint64_t *addr, uint64_t *bytes,
     *addr = (uint64_t)(uintptr_t)e.t.mem; *bytes = texels * (uint64_t)bpb; *texel = (uint32_t)bpb;
     return f;
 }
-int vka_tex_id_storage_pending(int id) {
+// Lichii: a shader reads the image pool by an index it computes: no per-image scale bit reaches it, so every scaled image registration is made at its own size first
+// (DM_VK_SCALE_IMG; the pool's descriptors follow at the next submission, as img_unscale's rewritten IDs do). Outside a pass, on the recording thread
+int vka_tex_pool_scaled(void) { return atomic_load(&g_pool_scaled); }
+void vka_tex_pool_unscale(VkCommandBuffer cb, uint64_t key, const int *ids, int nids) {
+    if (nids >= 0) {   // (an ID that is no registered image: a handle not computed right, so every one, as when none is computed)
+        pthread_mutex_lock(&g_tmu);
+        int bad = 0; for (int k = 0; k < nids && !bad; k++) if (ids[k] <= 0 || ids[k] >= g_ntreg || !g_treg[ids[k]].img || !g_treg[ids[k]].t.serial) bad = ids[k];
+        if (!bad && VKA_ENV("DM_VK_BURST_LOG", 0)) {   // (once a shader: what it reaches, for a check against its dispatch)
+            static uint64_t seen[64]; static int nseen; int known = 0; for (int k = 0; k < nseen; k++) known |= seen[k] == key;
+            if (!known && nseen < 64) { seen[nseen++] = key; char s[400]; int o = 0; s[0] = 0;
+                for (int k = 0; k < nids && o < (int)sizeof s - 40; k++) { smap_ent *e = map_get(g_treg[ids[k]].t.serial);
+                    o += snprintf(s + o, sizeof s - o, " %d:%ux%u%s", ids[k], e && e->im ? e->im->w : 0, e && e->im ? e->im->h : 0, e && e->im && e->im->scaled ? " scaled" : ""); }
+                VLOG("render scale: shader %016llx reaches the image pool at texture IDs%s (frame %llu)", (unsigned long long)key, nids ? s : " none", (unsigned long long)vka_frame()); }
+        }
+        pthread_mutex_unlock(&g_tmu);
+        if (bad) { nids = -1; static _Atomic int odd; if (atomic_fetch_add(&odd, 1) < 8) VLOG("render scale: shader %016llx: computed image pool handle %d is no registered image: every pool image made at its own size", (unsigned long long)key, bad); }
+    }
+    if (nids < 0 && !atomic_exchange(&g_pool_scaled, 0)) return;
+    enum { MAXN = 1024 }; vka_img *ims[MAXN]; int n = 0;
+    pthread_mutex_lock(&g_tmu);
+    for (int k = nids < 0 ? 1 : 0; (nids < 0 ? k < g_ntreg : k < nids) && n < MAXN; k++) {
+        int id = nids < 0 ? k : ids[k];
+        if (!g_treg[id].img || !g_treg[id].t.serial) continue;
+        smap_ent *e = map_get(g_treg[id].t.serial);
+        if (!e || !e->im || !e->im->scaled) continue;
+        int dup = 0; for (int j = 0; j < n && !dup; j++) dup = ims[j] == e->im;
+        if (!dup) ims[n++] = e->im;
+    }
+    pthread_mutex_unlock(&g_tmu);
+    if (nids < 0 && n == MAXN) atomic_store(&g_pool_scaled, 1);   // (the rest at the next one)
+    for (int k = 0; k < n; k++) vka_tex_unscale(ims[k], cb, nids < 0 ? "the image pool read by index" : "a shader that writes it through the image pool");
+    static _Atomic int logged; if (n && (atomic_fetch_add(&logged, 1) < 16 || VKA_ENV("DM_VK_BURST_LOG", 0))) {
+        if (nids < 0) VLOG("render scale: shader %016llx reads the image pool by index: %d scaled image registrations made at their own size (frame %llu)", (unsigned long long)key, n, (unsigned long long)vka_frame());
+        else VLOG("render scale: shader %016llx writes texture ID %d (of %d) through the image pool: %d image(s) made at their own size, the first %ux%u (frame %llu)",
+                  (unsigned long long)key, ids[0], nids, n, ims[0]->w, ims[0]->h, (unsigned long long)vka_frame());
+    }
+}
+int vka_tex_id_storage_pending(int id, int keep_scaled) {
     pthread_mutex_lock(&g_tmu);
     smap_ent *e = id > 0 && id < g_ntreg && g_treg[id].t.serial ? map_get(g_treg[id].t.serial) : NULL;
-    int r = e && e->im && ((!(e->im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && storage_able(e->im) && !e->im->holds) || e->im->m.z || (e->im->scaled && !e->im->holds));   // (a zero-shared image gets memory of its own, a scaled one its own size: outside the pass too)
+    int r = e && e->im && ((!(e->im->usage & VK_IMAGE_USAGE_STORAGE_BIT) && storage_able(e->im) && !e->im->holds) || e->im->m.z || (e->im->scaled && !keep_scaled && !e->im->holds));   // (a zero-shared image gets memory of its own, a scaled one its own size: outside the pass too)
     pthread_mutex_unlock(&g_tmu);
     return r;
 }
