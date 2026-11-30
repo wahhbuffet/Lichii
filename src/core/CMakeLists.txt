@@ -16,6 +16,9 @@ add_library(core STATIC
     constants.h
     core.cpp
     core.h
+    nvn_direct_choice.h
+    nvn_hook.cpp
+    nvn_hook.h
     game_settings.cpp
     game_settings.h
     core_timing.cpp
@@ -1082,6 +1085,7 @@ add_library(core STATIC
     hle/service/nx2_fence_action.h
     hle/service/nx2_frame_interval.h
     hle/service/nx2_movie_clock.h
+    hle/service/nx2_native_image_lookup.h
     hle/service/nx2_video_input_queue.h
     hle/service/nx2_image_layout.h
     hle/service/nx2_present_pacer.h
@@ -1242,6 +1246,7 @@ endif()
 
 if (WIN32)
     target_compile_definitions(core PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    target_link_libraries(core PRIVATE psapi) # GetProcessMemoryInfo for the [longframe] page-fault count
 
     if(TARGET iw)
         target_link_libraries(core PRIVATE iw)

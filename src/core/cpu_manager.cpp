@@ -8,6 +8,7 @@
 #endif
 
 #include "core/cpu_manager.h"
+#include "core/nvn_hook.h"
 
 #include "common/dkb_cpu_trace.h"
 #include "common/fiber.h"
@@ -207,6 +208,7 @@ void CpuManager::RunThread(std::stop_token token, std::size_t core) {
                      : Common::DkbCpuTrace::Role::GuestSingleCore};
     /// Initialization
     system.RegisterCoreThread(core);
+    NvnHook::RegisterGuestCoreThread(core);
     std::string name = is_multicore ? ("CPUCore_" + std::to_string(core)) : std::string{"CPUThread"};
     Common::SetCurrentThreadName(name.c_str());
     Common::SetCurrentThreadPriority(Common::ThreadPriority::Critical);

@@ -43,6 +43,7 @@ constexpr std::string_view StageReading = "Reading game files";
 constexpr std::string_view StageExtracting = "Extracting shaders";
 constexpr std::string_view StageConverting = "Converting";
 constexpr std::string_view StageWriting = "Writing";
+constexpr std::string_view StagePacks = "Reading asset packs (MiB)";
 /// Conversions in flight (each holds a copy of its program).
 constexpr size_t MaxPendingJobs = 2048;
 
@@ -76,10 +77,36 @@ struct GameFiles {
     std::vector<FileSys::VirtualDir> romfs;
 };
 
+struct ReadingSteps {
+    void Advance(std::string_view next, std::optional<size_t> files = std::nullopt) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!current.empty()) {
+            LOG_INFO(Render_Vulkan, "Shader precache {:016x}: {} finished in {} ms", title_id,
+                     current,
+                     std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count());
+        }
+        current = next;
+        if (current.empty()) {
+            return;
+        }
+        if (files) {
+            LOG_INFO(Render_Vulkan, "Shader precache {:016x}: {} started ({} files)", title_id,
+                     current, *files);
+        } else {
+            LOG_INFO(Render_Vulkan, "Shader precache {:016x}: {} started", title_id, current);
+        }
+        started = std::chrono::steady_clock::now();
+    }
+
+    u64 title_id;
+    std::string_view current{};
+    std::chrono::steady_clock::time_point started{};
+};
+
 /// Opens the game file and collects its RomFS trees into `game`. Returns the error text when the
 /// file cannot be opened or has no RomFS.
 std::optional<std::string> OpenGame(Core::System& system, const fs::path& game_path,
-                                    GameFiles& game) {
+                                    GameFiles& game, ReadingSteps& steps) {
     FileSys::VirtualFilesystem filesystem = system.GetFilesystem();
     if (filesystem == nullptr) {
         filesystem = std::make_shared<FileSys::RealVfsFilesystem>();
@@ -90,6 +117,7 @@ std::optional<std::string> OpenGame(Core::System& system, const fs::path& game_p
         return "Cannot open the game file";
     }
     if (FileSys::NupContainer::IsNupFile(file)) {
+        steps.Advance("NUP opening and RomFS directory lookup");
         // Small memory cache: every member is read once.
         game.nup = std::make_unique<FileSys::NupContainer>(file, 128 * 1024 * 1024);
         if (game.nup->GetStatus() != Loader::ResultStatus::Success) {
@@ -113,10 +141,12 @@ std::optional<std::string> OpenGame(Core::System& system, const fs::path& game_p
         if (game.loader == nullptr) {
             return "Unsupported game file format";
         }
+        steps.Advance("RomFS loader read");
         FileSys::VirtualFile romfs;
         if (game.loader->ReadRomFS(romfs) != Loader::ResultStatus::Success || romfs == nullptr) {
             return "Cannot read the game's RomFS (are the keys installed?)";
         }
+        steps.Advance("RomFS directory extraction");
         if (auto dir = FileSys::ExtractRomFS(romfs)) {
             game.romfs.push_back(std::move(dir));
         }
@@ -271,6 +301,8 @@ void Write(std::ofstream& out, const T& value) {
     out.write(reinterpret_cast<const char*>(&value), sizeof(T));
 }
 
+constexpr std::string_view NativeWarmFilename = "warm-compute-native.bin";
+
 void WriteHeader(std::ofstream& out) {
     out.write("yuzucach", 8);
     Write(out, WarmCacheVersion);
@@ -294,6 +326,30 @@ void WriteWarmCount(const fs::path& warm_file, u64 entries) {
 
 fs::path ComputeWarmPath(u64 title_id) {
     return TitleDir(title_id) / "warm-compute.bin";
+}
+
+fs::path NativeComputeWarmPath(u64 title_id) {
+    return TitleDir(title_id) / NativeWarmFilename;
+}
+
+std::optional<u32> ReadNativeWarmCount(std::istream& in) {
+    std::array<char, NativeWarmMagic.size()> magic{};
+    u32 count{};
+    u64 size{};
+    if (!in.read(magic.data(), magic.size())
+             .read(reinterpret_cast<char*>(&count), sizeof(count))
+             .read(reinterpret_cast<char*>(&size), sizeof(size)) ||
+        magic != NativeWarmMagic ||
+        size < NativeWarmHeaderSize + u64{count} * (2 * sizeof(u32) + NativeWarmMinControl + 16) ||
+        (count == 0 && size != NativeWarmHeaderSize)) {
+        return std::nullopt;
+    }
+    in.seekg(0, std::ios::end);
+    if (!in || static_cast<u64>(in.tellg()) != size) {
+        return std::nullopt;
+    }
+    in.seekg(NativeWarmHeaderSize);
+    return in ? std::optional{count} : std::nullopt;
 }
 
 fs::path WarmMarkerPath(const fs::path& warm_file) {
@@ -395,10 +451,75 @@ void DropStaleWarmMarker(const fs::path& warm_file, const fs::path& new_file) {
     fs::remove(WarmMarkerPath(warm_file), ignored);
 }
 
-bool WarmPending(u64 title_id) {
-    const auto file = ComputeWarmPath(title_id);
+fs::path WarmProgressPath(const fs::path& warm_file) {
+    fs::path progress = warm_file;
+    progress.replace_extension(".progress");
+    return progress;
+}
+
+std::unordered_set<u64> ReadWarmProgress(const fs::path& warm_file, const WarmStamp& current) {
+    std::ifstream in(WarmProgressPath(warm_file));
+    WarmStamp stamp;
+    std::string format;
+    if (!(in >> format) || format != "v1" ||
+        !(in >> stamp.size >> stamp.content_hash >> stamp.entries >> stamp.driver >>
+          stamp.device_id >> stamp.cache_version >> stamp.variant) ||
+        !stamp.Matches(current)) {
+        return {};
+    }
+    std::unordered_set<u64> built;
+    u64 key{};
+    while (in >> std::hex >> key) {
+        built.insert(key);
+    }
+    return built;
+}
+
+bool WriteWarmProgress(const fs::path& warm_file, const WarmStamp& stamp,
+                       const std::unordered_set<u64>& built) {
+    std::ofstream out(WarmProgressPath(warm_file), std::ios::trunc);
+    out << "v1 " << stamp.size << ' ' << stamp.content_hash << ' ' << stamp.entries << ' '
+        << stamp.driver << ' ' << stamp.device_id << ' ' << stamp.cache_version << ' '
+        << stamp.variant << '\n'
+        << std::hex;
+    for (const u64 key : built) {
+        out << key << '\n';
+    }
+    out.close();
+    return static_cast<bool>(out);
+}
+
+fs::path WarmRequestPath(const fs::path& warm_file) {
+    fs::path request = warm_file;
+    request.replace_extension(".requested");
+    return request;
+}
+
+bool WarmRequested(const fs::path& warm_file) {
+    std::error_code ec;
+    return fs::exists(WarmRequestPath(warm_file), ec);
+}
+
+bool SetWarmRequested(const fs::path& warm_file, bool requested) {
+    std::error_code ec;
+    if (!requested) {
+        fs::remove(WarmRequestPath(warm_file), ec);
+        return !ec;
+    }
+    fs::create_directories(warm_file.parent_path(), ec);
+    std::ofstream out(WarmRequestPath(warm_file), std::ios::trunc);
+    return static_cast<bool>(out);
+}
+
+bool WarmPending(u64 title_id, bool native) {
+    const auto file = native ? NativeComputeWarmPath(title_id) : ComputeWarmPath(title_id);
     std::error_code ec;
     return !fs::exists(file, ec) || !fs::exists(WarmMarkerPath(file), ec);
+}
+
+bool NativeWarmFilesStale(u64 title_id) {
+    std::ifstream in(NativeComputeWarmPath(title_id), std::ios::binary);
+    return !ReadNativeWarmCount(in).has_value();
 }
 
 void RequestWarmBeforeStart(bool before_start) {
@@ -419,12 +540,18 @@ bool TakeSkipWarm() {
 }
 
 bool DeleteWarmFiles(u64 title_id, std::string* error) {
+    LOG_INFO(Render_Vulkan, "Shader precache: deleting the precache files of {:016x}", title_id);
     const auto warm = ComputeWarmPath(title_id);
     fs::path tmp = warm;
     tmp += ".tmp";
+    const auto native = NativeComputeWarmPath(title_id);
+    auto native_tmp = native;
+    native_tmp += ".tmp";
     bool ok = true;
     for (const auto& path :
-         {warm, WarmMarkerPath(warm), WarmCountPath(warm), tmp,
+         {warm, WarmMarkerPath(warm), WarmCountPath(warm), WarmProgressPath(warm),
+          WarmRequestPath(warm), tmp, native, WarmMarkerPath(native), WarmProgressPath(native),
+          native_tmp,
           TitleDir(title_id) / "precache-graphics.bin"}) {
         std::error_code ec;
         fs::remove(path, ec);
@@ -487,6 +614,8 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         }
     };
     const auto begin = std::chrono::steady_clock::now();
+    ReadingSteps steps{title_id};
+    steps.Advance("output preparation");
     report(StageReading, 0, 0);
 
     const fs::path output_dir = options.output_dir.empty() ? TitleDir(title_id) : options.output_dir;
@@ -495,11 +624,17 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     const fs::path compute_path = output_dir / "warm-compute.bin";
     fs::path compute_tmp = compute_path;
     compute_tmp += ".tmp";
+    const fs::path native_path = output_dir / NativeWarmFilename;
+    auto native_tmp = native_path;
+    native_tmp += ".tmp";
     std::ofstream compute_out;
+    std::ofstream native_out;
     const auto fail = [&](std::string error) {
         compute_out.close();
+        native_out.close();
         std::error_code ignored;
         fs::remove(compute_tmp, ignored);
+        fs::remove(native_tmp, ignored);
         result.ok = false;
         result.error = std::move(error);
         LOG_WARNING(Render_Vulkan, "Shader precache build for {:016x} failed: {}", title_id,
@@ -508,23 +643,32 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     };
 
     GameFiles game;
-    if (const auto error = OpenGame(system, game_path, game)) {
+    steps.Advance("game opening and loader identification");
+    if (const auto error = OpenGame(system, game_path, game, steps)) {
         return fail(*error);
     }
+    const bool loose_exefs =
+        game.loader && game.loader->GetFileType() == Loader::FileType::DeconstructedRomDirectory;
 
     // Archive list, in the offline pipeline's order: every shader archive of each package, then
     // each package's effects, sorted by path inside a package (see ClassifyGameFile).
     std::vector<ArchiveFile> archives;
     std::vector<ArchiveFile> effects;
+    std::vector<ArchiveFile> packs;
     ZstdDictionaries dictionaries;
     FileSys::VirtualFile dictionary_pack;
     for (const auto& romfs : game.romfs) {
+        steps.Advance("RomFS file enumeration and sorting");
         std::vector<ArchiveFile> files;
         ListFiles(romfs, "", files);
         std::sort(files.begin(), files.end(),
                   [](const ArchiveFile& a, const ArchiveFile& b) { return a.path < b.path; });
+        steps.Advance("RomFS file classification and header probing", files.size());
         std::vector<ArchiveFile> package_effects;
         for (auto& file : files) {
+            if (stop.stop_requested()) {
+                return fail("Stopped");
+            }
             switch (ClassifyGameFile(file.path)) {
             case GameFileKind::ShaderArchive:
                 archives.push_back(file);
@@ -535,32 +679,61 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
             case GameFileKind::ZstdDictionaries:
                 dictionary_pack = file.file; // the newest package wins
                 break;
-            case GameFileKind::Other:
+            case GameFileKind::Other: {
+                const auto size = file.file->GetSize();
+                if (IsFramePack({}, file.path, size) ||
+                    (size >= 4 && (!loose_exefs || IsPdatPackPath(file.path)) &&
+                     IsFramePack(file.file->ReadBytes(4, 0), file.path, size))) {
+                    packs.push_back(file);
+                }
                 break;
+            }
             }
         }
         effects.insert(effects.end(), package_effects.begin(), package_effects.end());
     }
+    if (stop.stop_requested()) {
+        return fail("Stopped");
+    }
     archives.insert(archives.end(), effects.begin(), effects.end());
     if (dictionary_pack) {
+        steps.Advance("zstd dictionary loading");
         try {
             dictionaries.Load(dictionary_pack->ReadAllBytes());
         } catch (const ArchiveError& e) {
             LOG_WARNING(Render_Vulkan, "Shader precache: zstd dictionary pack: {}", e.what());
         }
     }
+    steps.Advance({});
     // Without archives the file is written empty: the precache then has only the pipeline cache
     // of earlier sessions to build.
     result.archives = archives.size();
-    LOG_INFO(Render_Vulkan, "Shader precache build: {} archives, {} zstd dictionaries",
-             archives.size(), dictionaries.Count());
+    result.packs = packs.size();
+    LOG_INFO(Render_Vulkan,
+             "Shader precache build: {} archives, {} asset packs, {} zstd dictionaries",
+             archives.size(), packs.size(), dictionaries.Count());
 
     compute_out.open(compute_tmp, std::ios::binary | std::ios::trunc);
-    if (!compute_out) {
+#ifdef LICHII_NVN_DIRECT
+    constexpr bool build_native = true;
+#else
+    constexpr bool build_native = false;
+#endif
+    if (build_native) {
+        native_out.open(native_tmp, std::ios::binary | std::ios::trunc);
+    }
+    if (!compute_out || (build_native && !native_out)) {
         return fail("Cannot write to " + Common::FS::PathToUTF8String(output_dir));
     }
     WriteHeader(compute_out);
+    u32 native_count = 0;
+    if (build_native) {
+        native_out.write(NativeWarmMagic.data(), NativeWarmMagic.size());
+        Write(native_out, native_count);
+        Write(native_out, u64{0});
+    }
 
+    std::unordered_set<PairHash, PairHasher> native_identities;
     std::unordered_set<PairHash, PairHasher> compute_identities;
     std::unordered_set<std::string> compute_keys;
     size_t archive_errors = 0;
@@ -568,9 +741,8 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     size_t seq = 0;
 
     const size_t threads =
-        options.threads != 0
-            ? options.threads
-            : std::clamp<size_t>(std::thread::hardware_concurrency() / 4, 2, 6);
+        options.threads != 0 ? options.threads
+                             : std::max<size_t>(std::thread::hardware_concurrency(), 1);
     auto converter = std::make_unique<Converter>(threads, stop);
 
     // Consumes finished conversions in submission order (first program wins on equal keys).
@@ -595,6 +767,44 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         }
     };
 
+    // Every program the readers find, from archives and asset packs alike
+    const auto on_record = [&](const ShaderRecord& record) {
+        if (record.stage != ProgramStage::Compute) {
+            return;
+        }
+        const auto allocation = build_native ? NativeComputeAllocation(record) : std::span<const u8>{};
+        if (!allocation.empty()) {
+            const auto control = record.control.first(
+                std::min<size_t>(record.control.size(), NativeWarmMaxControl));
+            if (native_identities.insert(PairHash{Hash128(allocation), Hash128(control)}).second) {
+                Write(native_out, static_cast<u32>(allocation.size()));
+                Write(native_out, static_cast<u32>(control.size()));
+                native_out.write(reinterpret_cast<const char*>(allocation.data()), allocation.size());
+                native_out.write(reinterpret_cast<const char*>(control.data()), control.size());
+                ++native_count;
+            }
+        }
+        if (!compute_identities.insert(PairHash{Hash128(record.code), Hash128(record.control)})
+                 .second) {
+            return;
+        }
+        const auto values = ReadComputeControl(record.control);
+        if (!values || !values->workgroup[0] || !values->workgroup[1] || !values->workgroup[2]) {
+            ++result.skipped;
+            return;
+        }
+        Job job;
+        job.control = *values;
+        job.seq = seq++;
+        job.program.assign(record.code.begin(), record.code.end());
+        converter->Push(std::move(job));
+        while (converter->Pending() > MaxPendingJobs && !stop.stop_requested()) {
+            if (auto r = converter->Next(true)) {
+                consume(std::move(*r));
+            }
+        }
+    };
+
     for (size_t archive_index = 0; archive_index < archives.size(); ++archive_index) {
         if (stop.stop_requested()) {
             converter.reset();
@@ -604,31 +814,6 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         const auto& archive = archives[archive_index];
         const auto data = archive.file->ReadAllBytes();
         const auto name = archive.path.substr(archive.path.rfind('/') + 1);
-        const auto on_record = [&](const ShaderRecord& record) {
-            if (record.stage != ProgramStage::Compute) {
-                return;
-            }
-            if (!compute_identities.insert(PairHash{Hash128(record.code), Hash128(record.control)})
-                     .second) {
-                return;
-            }
-            const auto values = ReadComputeControl(record.control);
-            if (!values || !values->workgroup[0] || !values->workgroup[1] ||
-                !values->workgroup[2]) {
-                ++result.skipped;
-                return;
-            }
-            Job job;
-            job.control = *values;
-            job.seq = seq++;
-            job.program.assign(record.code.begin(), record.code.end());
-            converter->Push(std::move(job));
-            while (converter->Pending() > MaxPendingJobs && !stop.stop_requested()) {
-                if (auto r = converter->Next(true)) {
-                    consume(std::move(*r));
-                }
-            }
-        };
         const auto on_member_error = [&](const std::string& error) {
             ++member_errors;
             LOG_DEBUG(Render_Vulkan, "Shader precache: {}: {}", archive.path, error);
@@ -642,6 +827,44 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         drain();
     }
     report(StageExtracting, archives.size(), archives.size());
+
+    // Asset packs, read a window at a time: Kirby Air Riders' is 16.6 GB.
+    u64 pack_bytes = 0;
+    for (const auto& pack : packs) {
+        pack_bytes += pack.file->GetSize();
+    }
+    u64 packs_done = 0;
+    FrameScanResult frames;
+    for (const auto& pack : packs) {
+        const u64 size = pack.file->GetSize();
+        const auto read = [&](u64 offset, size_t length) {
+            report(StagePacks, static_cast<size_t>((packs_done + offset) >> 20),
+                   static_cast<size_t>(pack_bytes >> 20));
+            auto bytes = pack.file->ReadBytes(length, static_cast<size_t>(offset));
+            drain();
+            return bytes;
+        };
+        const size_t compute_before = seq;
+        const auto scanned = ScanFrames(size, read, &dictionaries, on_record, stop);
+        frames.frames += scanned.frames;
+        frames.failed += scanned.failed;
+        frames.oversized += scanned.oversized;
+        frames.bytes_read += scanned.bytes_read;
+        packs_done += size;
+        LOG_INFO(Render_Vulkan,
+                 "Shader precache: {}: {} zstd frames, {} failed, {} too large, {} new compute "
+                 "programs",
+                 pack.path, scanned.frames, scanned.failed, scanned.oversized,
+                 seq - compute_before);
+        if (scanned.stopped) {
+            converter.reset();
+            return fail("Stopped");
+        }
+        if (scanned.read_failed) {
+            converter.reset();
+            return fail(fmt::format("Reading {} failed", pack.path));
+        }
+    }
 
     const size_t total_jobs = seq;
     while (consumed < total_jobs) {
@@ -658,8 +881,16 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     converter.reset();
 
     report(StageWriting, 0, 1);
+    u64 native_size{};
+    if (build_native) {
+        native_size = static_cast<u64>(native_out.tellp());
+        native_out.seekp(NativeWarmMagic.size());
+        Write(native_out, native_count);
+        Write(native_out, native_size);
+        native_out.close();
+    }
     compute_out.close();
-    if (!compute_out) {
+    if (!compute_out || (build_native && !native_out)) {
         return fail("Writing the precache file failed");
     }
     // A new file: the count of the old one no longer applies, and its marker only when the
@@ -672,12 +903,22 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         return fail("Cannot replace " + Common::FS::PathToUTF8String(compute_path));
     }
     WriteWarmCount(compute_path, result.compute_programs);
+    if (build_native) {
+        DropStaleWarmMarker(native_path, native_tmp);
+        fs::rename(native_tmp, native_path, ec);
+        if (ec) {
+            return fail("Cannot replace " + Common::FS::PathToUTF8String(native_path));
+        }
+        LOG_INFO(Render_NvnDirect, "Shader precache build for {:016x}: {} native compute entries, {} bytes",
+                 title_id, native_count, native_size);
+    }
     report(StageWriting, 1, 1);
     result.ok = true;
     LOG_INFO(Render_Vulkan,
              "Shader precache build for {:016x}: {} compute entries, {} programs skipped, {} "
-             "archive and {} member errors, {:.1f} s",
+             "archive and {} member errors, {} pack frames ({} failed, {} too large), {:.1f} s",
              title_id, result.compute_programs, result.skipped, archive_errors, member_errors,
+             frames.frames, frames.failed, frames.oversized,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
     return result;
 }

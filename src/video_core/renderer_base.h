@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -157,8 +158,9 @@ public:
     /// Returns true if a screenshot is being processed
     bool IsScreenshotPending() const;
 
-    /// Request a screenshot of the next frame.
-    void RequestScreenshot(void* data, std::function<void(bool)> callback,
+    /// Request a screenshot of the next frame. Returns false, and never calls `callback`, when
+    /// another screenshot is already requested.
+    bool RequestScreenshot(void* data, std::function<void(bool)> callback,
                            const Layout::FramebufferLayout& layout,
                            Service::Nvnflinger::LayerStackId layer_stack =
                                Service::Nvnflinger::LayerStackId::Default);
@@ -173,6 +175,10 @@ protected:
     RendererDeviceInfo device_info;
 
 private:
+    /// Serializes requesters (the frontend, the debug server, the frame capture) so that only one
+    /// of them claims a free screenshot slot.
+    std::mutex screenshot_request_mutex;
+
     /// Updates the framebuffer layout of the contained render window handle.
     void UpdateCurrentFramebufferLayout();
 };

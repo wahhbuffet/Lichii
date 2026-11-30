@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <string>
+
 #include <array>
 #include <cstddef>
 #include <cstdlib>
@@ -125,6 +127,9 @@ void OnSwitch(KThread* from, KThread* to, s64 now, s64 from_ticks);
 /// KScheduler::OnThreadStateChanged, under the scheduler lock.
 void OnStateChanged(KThread* thread, s64 now, bool was_waiting, bool now_runnable,
                     bool now_waiting);
+/// Since the last call (DM_NVN_CALLDIFF, per present): the JIT's totals over all cores and the 6 guest threads with the most
+/// time on a core, in ms.
+std::string FrameDelta();
 /// The client thread of a PresentClientBuffer request.
 void OnPresent(KThread* client);
 /// HoldHleReply kept the reply to `client` back for `ns`.

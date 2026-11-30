@@ -61,6 +61,7 @@ constexpr QRgb MedianLineColor = qRgba(255, 255, 255, 56);
 constexpr std::array CpuRoles{
     Role::GuestCore0, Role::GuestCore1,      Role::GuestCore2,  Role::GuestCore3, Role::GuestCore4,
     Role::GuestCore5, Role::GuestSingleCore, Role::GpuCommand, Role::GpuBack,
+    Role::VulkanWorker, Role::NvnReplay,
 };
 
 QFont MonoFont(int pixel_size, QFont::Weight weight = QFont::Normal) {
