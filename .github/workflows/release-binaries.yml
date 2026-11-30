@@ -100,8 +100,7 @@ jobs:
           # on Linux) hold none of the NVN direct code, so they gain The Duskbloods nothing. To bring
           # them back, re-add linux-x86_64-pgo, windows-x86_64-pgo (profile: lichii-windows.profdata)
           # and linux-aarch64-pgo with pgo: true; the steps and release notes still handle them.
-          - platform: macos-arm64
-            runner: macos-15
+          # No macos-arm64 on this branch (re-add platform: macos-arm64, runner: macos-15).
 
     steps:
       - name: Check out source
@@ -747,6 +746,12 @@ jobs:
             pgo_note="The PGO builds are the same programs compiled with profile-guided optimization. Linux uses clang with Eglantine's profile; Windows uses clang-cl and ThinLTO with a profile trained in Lichii on Ocarina of Time, so other games gain less. Prefer them when your CPU supports it."
           fi
 
+          mac_section=""
+          if compgen -G 'dist/lichii-macos-*' >/dev/null; then
+            mac_section="## macOS
+
+          $(row "arm64 (Apple Silicon)" "$(link zip lichii-macos-arm64.zip)" "" "macOS 15 or newer. Not notarized: right-click and choose Open the first time, or run \`xattr -dr com.apple.quarantine lichii.app\`. \`eden-cli\` is inside the app, in \`Contents/MacOS\`" | table)"
+          fi
           cat > notes.md <<EOF
           Automatic build of \`${GITHUB_REF_NAME}\` at ${GITHUB_SHA}.
 
@@ -767,9 +772,7 @@ jobs:
             row "amd64 / x86_64" "$(link zip lichii-windows-x86_64.zip)" "$(link "PGO zip" lichii-windows-x86_64-pgo.zip)" "Both built with clang-cl and ThinLTO; the PGO zip adds a profile trained on Ocarina of Time"
           } | table)
 
-          ## macOS
-
-          $(row "arm64 (Apple Silicon)" "$(link zip lichii-macos-arm64.zip)" "" "macOS 15 or newer. Not notarized: right-click and choose Open the first time, or run \`xattr -dr com.apple.quarantine lichii.app\`. \`eden-cli\` is inside the app, in \`Contents/MacOS\`" | table)
+          ${mac_section}
 
           ${pgo_note}
           EOF
