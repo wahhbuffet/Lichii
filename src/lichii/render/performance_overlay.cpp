@@ -21,6 +21,9 @@
 #include "qt_common/qt_common.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
+#ifdef LICHII_NVN_DIRECT
+#include "video_core/nvn_direct/nvn_direct.h"
+#endif
 
 namespace {
 
@@ -195,6 +198,12 @@ void PerformanceOverlay::updateStats(const Core::PerfStatsResults& results,
     if (const QString& dlss = m_mainWindow->DlssStatusText(); !dlss.isEmpty()) {
         tags << dlss;
     }
+#ifdef LICHII_NVN_DIRECT
+    // NVN direct mode: what stands in for the game's DLSS (the window filter below is another step)
+    if (const char* direct = nvn_direct_upscaler_name()) {
+        tags << QStringLiteral("DLSS: %1").arg(QString::fromUtf8(direct));
+    }
+#endif
     switch (Settings::values.scaling_filter.GetValue()) {
     case Settings::ScalingFilter::Fsr:
         tags << QStringLiteral("FSR");

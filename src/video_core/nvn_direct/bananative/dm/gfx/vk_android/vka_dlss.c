@@ -60,6 +60,8 @@ static int view_of(vka_img *im, const tex_t *t, const view_t *v, int has_v, uint
     return vka_img_lv(im, lv) && *layer < im->layers && vka_fmt_of(has_v && v->set_format ? v->format : t->d.format, f);
 }
 #define SC(im, v) ((im)->scaled ? vka_scaled(v) : (v))
+static const char *volatile g_up_name;   // Lichii: what upscaled the last evaluation (nvn_direct_upscaler_name)
+const char *nvn_direct_upscaler_name(void) { return g_up_name; }
 void vka_dlss_eval(VkCommandBuffer cb, const p_dlss *c) {
     vka_img *s = vka_tex_get(c->color, cb), *d = vka_tex_get(c->output, cb);
     uint32_t sl, sz, dl, dz; vka_fmt sf, df;
@@ -110,6 +112,7 @@ void vka_dlss_eval(VkCommandBuffer cb, const p_dlss *c) {
         }
         if (!fv && mv && zv) { up = "FSR 3.1"; fv = vka_fsr3_eval(cb, sv, zv, mv, rw, rh, uw, uh, jit, ms, c->reset); }
         static const char *last_up;
+        g_up_name = fv ? up : "spatial";
         if (fv && up != last_up) { last_up = up; VLOG("DLSS evaluation: upscaled by %s, %ux%u → %ux%u", up, rw, rh, uw, uh); }
         if (fv) { sv = fv; fsr = 1; sw = (int32_t)uw; sh = (int32_t)uh; ix0 = iy0 = 0; ix1 = (int32_t)uw; iy1 = (int32_t)uh; jit[0] = jit[1] = 0; }
     }

@@ -423,6 +423,10 @@ void nvn_direct_present_composited(uint64_t id, uint64_t tick);
 /// (vka_exec.c, from the per-part timestamps); -1 = none measured yet. For the performance overlay.
 double nvn_direct_gpu_busy_ms(void);
 
+/// What upscaled the game's last DLSS evaluation ("NVIDIA DLSS", "AMD FSR 4", "FSR 3.1",
+/// "spatial"), NULL = none yet (vka_dlss.c). For the performance overlay.
+const char* nvn_direct_upscaler_name(void);
+
 /// Whether an implemented slot's call would wait for the replay's GPU now:
 /// nvnSyncWait on a fenced sync the GPU has not reached, nvnQueueFinish on a queue whose last
 /// submission it has not, a window acquire whose image Lichii's composite still reads. Lichii
