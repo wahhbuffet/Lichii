@@ -235,11 +235,17 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     // host's thread wake-up latency to every handoff. EDEN_NX2_IDLE_SPIN_US=<n>: poll for up to
     // that many microseconds before blocking. Switch 2 titles poll 100 us by default outside Android
     // (title 1's frames: 42 ms without, 35 ms with 50 us, 34 ms with 100 us, 36 ms with 300 us).
-    static const long long spin_setting = [] {
+    // Read again about once a second, so a live switch (the NVN direct ctl's DM_VK_AB) can change it in a run.
+    static std::atomic<long long> spin_setting{-2};
+    static std::atomic<std::chrono::steady_clock::rep> spin_read_at{};
+    if (const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        spin_setting.load(std::memory_order_relaxed) == -2 ||
+        now - spin_read_at.load(std::memory_order_relaxed) > std::chrono::steady_clock::duration{std::chrono::seconds{1}}.count()) {
+        spin_read_at.store(now, std::memory_order_relaxed);
         const char* text = std::getenv("EDEN_NX2_IDLE_SPIN_US");
-        return text ? std::strtoll(text, nullptr, 10) : -1LL;
-    }();
-    long long spin_us = spin_setting;
+        spin_setting.store(text ? std::strtoll(text, nullptr, 10) : -1LL, std::memory_order_relaxed);
+    }
+    long long spin_us = spin_setting.load(std::memory_order_relaxed);
     if (spin_us < 0) {
 #ifdef __ANDROID__
         spin_us = 0;

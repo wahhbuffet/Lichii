@@ -1138,8 +1138,9 @@ void vka_xb_stats(char *b, size_t n, double frames) {
       if (d[0] | d[1] | d[2] | d[3]) VLOG("storage buffers from the VRAM cache per frame (DM_VK_SB_VC): %.1f served, %.1f refused by the cache, %.1f no size, %.1f copy not aligned",
                                           d[0] / frames, d[1] / frames, d[2] / frames, d[3] / frames); }
     { static uint64_t s0[6]; uint64_t d[6]; int any = 0; for (int k = 0; k < 6; k++) { d[k] = g_mir_st[k] - s0[k]; s0[k] = g_mir_st[k]; any |= d[k] != 0; }   // Lichii: DM_VK_SB_MIRROR
-      if (any) VLOG("storage-buffer mirror per frame (DM_VK_SB_MIRROR): %.1f bindings served, %.1f in place (copy pending or GPU write), %.1f not mirrored; %.1f syncs copied %.2f MiB, %.2f whole-segment copies",
-                    d[0] / frames, d[1] / frames, d[2] / frames, d[3] / frames, d[4] / frames / 1048576.0, d[5] / frames);
+      uint64_t flt, prp; nvn_dirty_stats(&flt, &prp); static uint64_t flt0; const double fpf = (flt - flt0) / frames; flt0 = flt; uint64_t w1, p1, k1; nvn_dirty_times(&w1, &p1, &k1); static uint64_t w0, p0, k0; const double tw = (double)(w1 - w0), tp = (double)(p1 - p0), tt = (double)(k1 - k0); w0 = w1; p0 = p1; k0 = k1;
+      if (any) VLOG("storage-buffer mirror per frame (DM_VK_SB_MIRROR): %.1f bindings served, %.1f in place (copy pending or GPU write), %.1f not mirrored; %.1f syncs copied %.2f MiB, %.2f whole-segment copies; %.0f tracked-page faults (all users), handling them %.2f ms, re-protecting %.2f ms, protection changes %.2f ms",
+                    d[0] / frames, d[1] / frames, d[2] / frames, d[3] / frames, d[4] / frames / 1048576.0, d[5] / frames, fpf, tw / frames / 1e6, tp / frames / 1e6, tt / frames / 1e6);
       static uint64_t f0[4]; uint64_t e[4]; for (int k = 0; k < 4; k++) { e[k] = g_mir_full[k] - f0[k]; f0[k] = g_mir_full[k]; }
       if (any) VLOG("storage-buffer mirror whole copies caused per frame: %.2f ranges past %d, %.2f GPU writes not placed, %.2f invalidations, %.2f CPU write logs lost",
                     e[0] / frames, VKA_ENV("DM_VK_SB_MIRROR_P", 8192), e[1] / frames, e[2] / frames, e[3] / frames);
@@ -1290,8 +1291,11 @@ static void mir_sync(VkCommandBuffer cb) {
     if (inv) g_mir_full[2]++;
     for (int i = 0; inv && i < g_nmir; i++) { mir_t *m = &g_mir[i]; m->full = 1; m->np = 0; if (inv > m->wfence) m->wfence = inv; m->wq = -1; }
     vgw_done_flush();   // (done GPU writes found by raw global memory logs reach mir_gw)
+    nvn_dirty_set_ahead(VKA_ENV("DM_VK_SB_AHEAD", 16));   // Lichii (live, default 16; 0 = off): pages one CPU write also disarms (nvn_tracking.c g_ahead). st_a0/st_a16 2026-11-30: faults ~2,550 -> ~240 a frame, write tracking ~5 ms less CPU, the frame settles at ~22 ms in ~15 s instead of ~1 min; same steady frame
     static nvn_dirty_range wr[4096];
     const int nwr = nvn_dirty_take_mirror(wr, 4096); int any = 0;
+    // (lazy1 2026-11-30: ~2,500 tracked-page faults a frame with the mirror, ~0 without; each copied page is written about once a frame, so
+    // protecting once a frame instead of at every sync left the faults the same and copied ~150 MiB a frame: removed)
     for (int i = 0; i < g_nmir; i++) {
         mir_t *m = &g_mir[i];
         if (m->failed) continue;

@@ -1250,6 +1250,7 @@ endif()
 
 if (WIN32)
     target_compile_definitions(core PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    target_link_libraries(core PRIVATE psapi) # GetProcessMemoryInfo for the [longframe] page-fault count
 
     if(TARGET iw)
         target_link_libraries(core PRIVATE iw)

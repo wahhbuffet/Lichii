@@ -16,7 +16,20 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
+#ifdef _WIN32
+// [longframe]: thread CPU times, process page faults, thread snapshots and names.
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#include <psapi.h>
+#endif
 #include <utility>
 #include <vector>
 
@@ -613,6 +626,53 @@ struct GameWait {
     }
 };
 GameWait g_game_wait;
+/// DM_NVN_CALLDIFF=1 (default off, needs DM_VK_PRESENT_STATS=1): NVN calls counted per slot, so a [longframe] line names the
+/// functions whose call counts differ from the present before.
+const bool g_calldiff = [] { const char* e = std::getenv("DM_NVN_CALLDIFF"); return e && *e == '1'; }();
+std::array<std::atomic<u32>, MaxSlots> g_calldiff_n{};
+std::array<std::atomic<u64>, MaxSlots> g_calldiff_halt_ns{}; ///< RunHaltedCall's wall ns per slot (the present's own PresentDirect left out)
+std::atomic<u64> g_calldiff_present_ns{}; ///< PresentDirect's
+extern "C" void nvn_dirty_stats(uint64_t* faults, uint64_t* preps);
+extern "C" void nvn_dirty_times(uint64_t* written_ns, uint64_t* protect_ns, uint64_t* track_ns);
+#ifdef _WIN32
+/// DM_NVN_CALLDIFF: first-chance access violations (every handler's, counted before them), by 1 GiB of the address and of the code.
+struct AvCount {
+    static constexpr int N = 64;
+    std::array<std::atomic<u64>, N> key{}, n{}; // key: (data GiB << 24 | code GiB) + 1
+    std::atomic<u64> total{}, writes{}, lost{};
+    static LONG CALLBACK Handler(EXCEPTION_POINTERS* e) {
+        if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+        AvCount& c = Get();
+        c.total.fetch_add(1, std::memory_order_relaxed);
+        if (e->ExceptionRecord->ExceptionInformation[0] == 1) c.writes.fetch_add(1, std::memory_order_relaxed);
+        const u64 k = ((e->ExceptionRecord->ExceptionInformation[1] >> 30) << 24 | (u64(e->ContextRecord->Rip) >> 30 & 0xFFFFFF)) + 1;
+        for (int i = 0; i < N; ++i) {
+            const int j = int((k * 0x9E3779B97F4A7C15ull >> 58) + i) % N;
+            u64 cur = c.key[j].load(std::memory_order_relaxed);
+            if (cur == 0 && c.key[j].compare_exchange_strong(cur, k)) cur = k;
+            if (cur == k) { c.n[j].fetch_add(1, std::memory_order_relaxed); return EXCEPTION_CONTINUE_SEARCH; }
+        }
+        c.lost.fetch_add(1, std::memory_order_relaxed);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    static AvCount& Get() { static AvCount c; return c; }
+    std::array<u64, N> last{}; u64 last_total{}, last_writes{};
+    /// Since the last call: the count, writes, and the 4 largest (data GiB, code GiB) buckets.
+    std::string Delta() {
+        std::vector<std::pair<u64, int>> d;
+        for (int i = 0; i < N; ++i) { const u64 v = n[i].load(std::memory_order_relaxed); if (v != last[i]) d.emplace_back(v - last[i], i); last[i] = v; }
+        std::sort(d.rbegin(), d.rend());
+        const u64 t = total.load(), w = writes.load();
+        std::string out = fmt::format("access violations {} ({} writes)", t - last_total, w - last_writes);
+        last_total = t; last_writes = w;
+        for (size_t i = 0; i < d.size() && i < 4; ++i) {
+            const u64 k = key[d[i].second].load() - 1;
+            out += fmt::format(", {} at data {:#x} code {:#x}", d[i].first, (k >> 24) << 30, (k & 0xFFFFFF) << 30);
+        }
+        return out;
+    }
+};
+#endif
 
 /// Direct mode's block entries. Returns whether the JIT halts for the call (HaltedCallSvc).
 bool DirectEntry(State& state, u64 pc, Dynarmic::A64::Jit& jit, Core::Memory::Memory& memory) {
@@ -668,6 +728,7 @@ bool DirectEntry(State& state, u64 pc, Dynarmic::A64::Jit& jit, Core::Memory::Me
         ReturnFromGuestCall(jit, memory);
         return false;
     }
+    if (g_calldiff) g_calldiff_n[slot].fetch_add(1, std::memory_order_relaxed);
     const Slot& target = state.slots[slot];
     jit.SetRegister(16, lr);
     if (target.front < 0 || !nvn_direct_implemented(target.front)) {
@@ -958,17 +1019,185 @@ extern "C" uint64_t nvn_direct_present_gaps(void);
 namespace {
 /// Lichii: DM_VK_PRESENT_STATS (or DM_NVN_GAMEWAIT): every 300 presents, the spread of the intervals between the frames handed to Lichii (min/max/stddev ms), the presents that
 /// showed nothing new (the previous frame stays: shown twice) and the frames the take skipped (a ticket jumped).
+#ifdef _WIN32
+u64 Ft(const FILETIME& f) { return (u64{f.dwHighDateTime} << 32) | f.dwLowDateTime; } // 100 ns units
+/// [longframe]: a hitch is over before anyone can look, so a low-priority thread keeps the last ~64
+/// per-thread CPU samples (20 ms apart) and a hitch asks which threads were busy over its span.
+struct ThreadSampler {
+    struct Sample { u64 t_ns; std::unordered_map<DWORD, u64> cpu; };
+    std::mutex m;
+    std::array<Sample, 64> ring{};
+    size_t head{}, count{};
+    std::unordered_map<DWORD, std::string> names;
+    ThreadSampler() { std::thread([this] { Run(); }).detach(); } // object is leaked (see Get): never dangles
+    static ThreadSampler& Get() { static auto* s = new ThreadSampler; return *s; }
+    void Run() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        std::unordered_map<DWORD, HANDLE> h; // cached handles, closed when the thread is gone
+        for (;; Sleep(20)) {
+            const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if (snap == INVALID_HANDLE_VALUE) continue;
+            Sample s{GameWait::Now(), {}};
+            THREADENTRY32 e{sizeof e};
+            for (bool ok = Thread32First(snap, &e); ok; ok = Thread32Next(snap, &e)) {
+                if (e.th32OwnerProcessID != GetCurrentProcessId()) continue;
+                HANDLE& th = h[e.th32ThreadID];
+                if (!th) {
+                    th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, e.th32ThreadID);
+                    PWSTR w = nullptr;
+                    if (th && SUCCEEDED(GetThreadDescription(th, &w)) && w) {
+                        char buf[96]{};
+                        WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, sizeof buf - 1, nullptr, nullptr);
+                        std::lock_guard l(m); names[e.th32ThreadID] = buf;
+                    }
+                    if (w) LocalFree(w);
+                }
+                FILETIME c, x, k, u;
+                if (th && GetThreadTimes(th, &c, &x, &k, &u)) s.cpu[e.th32ThreadID] = Ft(k) + Ft(u);
+            }
+            CloseHandle(snap);
+            for (auto it = h.begin(); it != h.end();) {
+                if (s.cpu.count(it->first)) { ++it; continue; }
+                if (it->second) CloseHandle(it->second);
+                { std::lock_guard l(m); names.erase(it->first); }
+                it = h.erase(it);
+            }
+            std::lock_guard l(m);
+            ring[head] = std::move(s); head = (head + 1) % ring.size(); count = (std::min)(count + 1, ring.size());
+        }
+    }
+    /// Top 5 threads by CPU ms over [t0, t1] (steady ns), from the samples that bracket it.
+    std::string Top(u64 t0, u64 t1) {
+        std::lock_guard l(m);
+        const Sample *lo = nullptr, *hi = nullptr;
+        for (size_t i = 0; i < count; ++i) { // oldest to newest
+            const Sample& s = ring[(head + ring.size() - count + i) % ring.size()];
+            if (s.t_ns <= t0 || !lo) lo = &s;
+            if (!hi && s.t_ns >= t1) hi = &s;
+        }
+        if (!hi && count) hi = &ring[(head + ring.size() - 1) % ring.size()];
+        std::vector<std::pair<u64, DWORD>> d;
+        if (lo && hi && lo != hi)
+            for (const auto& [tid, v] : hi->cpu) {
+                const auto p = lo->cpu.find(tid);
+                d.emplace_back(v - (p != lo->cpu.end() ? p->second : 0), tid);
+            }
+        std::sort(d.rbegin(), d.rend());
+        std::string out;
+        for (size_t i = 0; i < d.size() && i < 5; ++i)
+            out += fmt::format("{}{} '{}' {:.1f} ms", i ? "; " : "", d[i].second, names[d[i].second], d[i].first / 1e4);
+        return out.empty() ? "no samples" : out;
+    }
+};
+#endif
 struct ShowStats {
     std::chrono::steady_clock::time_point last{};
     double n{}, sum{}, sq{}, mn{1e9}, mx{};
     u64 repeats{}, base_gaps{};
+    u64 idx{}, prev[4]{}, p_pf{}; // [longframe]: previous present's totals
+    std::array<u32, MaxSlots> cd_tot{}, cd_prev{}, cd_seen{}; // DM_NVN_CALLDIFF: totals at the last present, that present's calls, presents with a call
+    std::array<u64, MaxSlots> cd_htot{}, cd_hprev{}; u64 cd_ptot{}, cd_pprev{}; // DM_NVN_CALLDIFF: halted-call ns, as cd_tot / cd_prev
+    u64 cd_flt{}, cd_wns{}; // DM_NVN_CALLDIFF: tracked-page faults and their handling ns at the last present
     void Shown() {
         const auto now = std::chrono::steady_clock::now();
+        // [longframe]: DM_VK_HITCH_MS (default 100, 0 = off) is the interval that gets a line.
+        static const double hitch_ms = [] { const char* e = std::getenv("DM_VK_HITCH_MS"); return e ? std::atof(e) : 100.0; }();
+        // [longframe]: the cheap per-present reads; the NVN/wait buckets are only counted with DM_NVN_GAMEWAIT=1.
+        const u64 cur[4]{g_game_wait.call_ns.load(std::memory_order_relaxed), g_game_wait.take_ns, g_game_wait.composite_ns, g_game_wait.pace_ns};
+        u64 pf = 0;
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS pmc{sizeof pmc};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) pf = pmc.PageFaultCount;
+        // the sampler snapshots every system thread each 20 ms: only when DM_VK_HITCH_MS is set explicitly
+        static const bool sampler = hitch_ms > 0 && std::getenv("DM_VK_HITCH_MS");
+        if (sampler) ThreadSampler::Get(); // starts the sampler on the first present
+#endif
+        ++idx;
         if (last.time_since_epoch().count()) {
             const double ms = std::chrono::duration<double, std::milli>(now - last).count();
             n += 1; sum += ms; sq += ms * ms; mn = (std::min)(mn, ms); mx = (std::max)(mx, ms);
+            if (hitch_ms > 0 && ms >= hitch_ms) { // [longframe]: where a long frame's time went
+                std::string b = "buckets n/a"; // n/a when off or reset by GameWait::Log
+                if (g_game_wait.on && cur[0] >= prev[0] && cur[1] >= prev[1] && cur[2] >= prev[2] && cur[3] >= prev[3]) {
+                    const double d[4]{(cur[0] - prev[0]) / 1e6, (cur[1] - prev[1]) / 1e6, (cur[2] - prev[2]) / 1e6, (cur[3] - prev[3]) / 1e6};
+                    b = fmt::format("NVN calls {:.1f}, fill {:.1f}, composite wait {:.1f}, pacing {:.1f}, rest {:.1f} ms", d[0], d[1], d[2], d[3], ms - d[0] - d[1] - d[2] - d[3]);
+                }
+                std::string host;
+#ifdef _WIN32
+                host = fmt::format("; page faults {}", pf - p_pf); // no per-thread CPU: the guest thread moves between host threads
+#endif
+                LOG_INFO(Core, "[longframe] present {} interval {:.1f} ms: {}{}", idx, ms, b, host);
+                if (g_calldiff) LOG_INFO(Core, "[longframe] calls vs the present before: {}", CallDiff());
+#ifdef _WIN32
+                const auto ns = [](auto t) { return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count()); };
+                if (sampler) LOG_INFO(Core, "[longframe] threads: {}", ThreadSampler::Get().Top(ns(last), ns(now)));
+#endif
+            } else if (g_calldiff && idx % 32 == 16) { // a baseline: ordinary presents' lines (two a 64-present cycle: one is off a spike)
+                LOG_INFO(Core, "[normalframe] present {} interval {:.1f} ms; page faults {}; calls vs the present before: {}", idx, ms, pf - p_pf, CallDiff());
+            }
         }
+        if (g_calldiff)
+            for (u32 i = 0; i < MaxSlots; ++i) {
+                const u32 t = g_calldiff_n[i].load(std::memory_order_relaxed);
+                cd_prev[i] = t - cd_tot[i]; cd_tot[i] = t;
+                if (cd_prev[i]) ++cd_seen[i];
+                const u64 h = g_calldiff_halt_ns[i].load(std::memory_order_relaxed);
+                cd_hprev[i] = h - cd_htot[i]; cd_htot[i] = h;
+            }
+        if (g_calldiff) { const u64 p = g_calldiff_present_ns.load(std::memory_order_relaxed); cd_pprev = p - cd_ptot; cd_ptot = p; }
+        if (g_calldiff) { u64 f, pr, w, pt, tk; nvn_dirty_stats(&f, &pr); nvn_dirty_times(&w, &pt, &tk); cd_flt = f; cd_wns = w; }
+#ifdef _WIN32
+        if (g_calldiff) {
+            static const bool av_on = [] { return AddVectoredExceptionHandler(1, AvCount::Handler) != nullptr; }(); (void)av_on;
+            AvCount::Get().Delta(); // (the window is one present)
+        }
+#endif
+        if (g_calldiff && Kernel::Nx2ThreadStats::g_enabled) Kernel::Nx2ThreadStats::FrameDelta();
+        std::copy(cur, cur + 4, prev); p_pf = pf;
         last = now;
+    }
+    /// This present's NVN calls against the present before's (cd_prev, not yet updated): every function called in either that is
+    /// called in under 5 % of presents, or called in one and not the other; then the tracked-page faults since the last present.
+    std::string CallDiff() {
+        std::vector<std::tuple<u32, u32, u32, u32>> d; // presents seen, slot, now, before
+        u64 total = 0, total_prev = 0;
+        for (u32 i = 0; i < MaxSlots; ++i) {
+            const u32 now = g_calldiff_n[i].load(std::memory_order_relaxed) - cd_tot[i], before = cd_prev[i];
+            total += now; total_prev += before;
+            if ((now || before) && (u64{cd_seen[i]} * 20 < idx || (now == 0) != (before == 0))) d.emplace_back(cd_seen[i], i, now, before);
+        }
+        std::sort(d.begin(), d.end());
+        std::map<u32, std::string> names;
+        if (State* st = Get()) {
+            std::scoped_lock lock{st->mutex};
+            for (const auto& [name, slot] : st->slot_by_name) names[slot] = name;
+        }
+        u64 f, pr, w, pt, tk; nvn_dirty_stats(&f, &pr); nvn_dirty_times(&w, &pt, &tk);
+        std::string out = fmt::format("{} calls (before {}), tracked faults {} handled {:.2f} ms", total, total_prev, f - cd_flt, (w - cd_wns) / 1e6);
+        { // halted calls by wall time (the present's PresentDirect is the previous present's: it runs after Shown)
+            std::vector<std::tuple<u64, u32, u64>> h;
+            for (u32 i = 0; i < MaxSlots; ++i) {
+                const u64 now = g_calldiff_halt_ns[i].load(std::memory_order_relaxed) - cd_htot[i];
+                if (now || cd_hprev[i]) h.emplace_back(now, i, cd_hprev[i]);
+            }
+            std::sort(h.rbegin(), h.rend());
+            out += fmt::format("; halted calls (ms, before):");
+            for (size_t k = 0; k < h.size() && k < 6; ++k) {
+                const auto& [now, i, before] = h[k];
+                out += fmt::format(" {} {:.2f} ({:.2f}) x{}", names.count(i) ? names[i] : fmt::format("slot {}", i), now / 1e6, before / 1e6,
+                                   g_calldiff_n[i].load(std::memory_order_relaxed) - cd_tot[i]);
+            }
+            out += fmt::format("; last PresentDirect {:.2f} ms (before {:.2f})", (g_calldiff_present_ns.load() - cd_ptot) / 1e6, cd_pprev / 1e6);
+        }
+#ifdef _WIN32
+        out += "; " + AvCount::Get().Delta();
+#endif
+        if (Kernel::Nx2ThreadStats::g_enabled) out += "; " + Kernel::Nx2ThreadStats::FrameDelta();
+        for (size_t k = 0; k < d.size() && k < 60; ++k) {
+            const auto& [seen, i, now, before] = d[k];
+            out += fmt::format("; {} {} ({}) in {} of {}", names.count(i) ? names[i] : fmt::format("slot {}", i), now, before, seen, idx);
+        }
+        return out;
     }
     void Log(u64 own) {
         if (own % 300 != 0) return;
@@ -1155,6 +1384,8 @@ void RunHaltedCall(Core::System& system, std::array<u64, 8>& args) {
     const bool sync_wait = std::string_view{nvn_direct_name(target.front)} == "nvnSyncWait";
     const GameWait::Kind kind = GameWait::KindOf(nvn_direct_name(target.front));
     const u64 halt_t0 = g_game_wait.on ? GameWait::Now() : 0;
+    const auto cd_t0 = g_calldiff ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const auto cd_ns = [&] { return u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - cd_t0).count()); };
     bool waited = false;
     if (nvn_direct_call_blocks(target.front, args.data())) {
         auto& kernel = system.Kernel();
@@ -1190,10 +1421,13 @@ void RunHaltedCall(Core::System& system, std::array<u64, 8>& args) {
         g_game_wait.halt_ns[kind].fetch_add(GameWait::Now() - halt_t0, std::memory_order_relaxed);
         g_game_wait.halts[kind].fetch_add(1, std::memory_order_relaxed);
     }
+    if (g_calldiff) g_calldiff_halt_ns[slot].fetch_add(cd_ns(), std::memory_order_relaxed);
     if (std::string_view{nvn_direct_name(target.front)} != "nvnQueuePresentTexture") {
         return;
     }
+    const auto pd_t0 = std::chrono::steady_clock::now();
     PresentDirect(system, state);
+    if (g_calldiff) g_calldiff_present_ns.fetch_add(u64(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - pd_t0).count()), std::memory_order_relaxed);
 #else
     (void)system;
     (void)args;

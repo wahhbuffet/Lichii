@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "hle.h"
 #include "nvn_direct.h"
@@ -51,6 +52,16 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_rwlock_t g_rw = PTHREAD_RWLOCK_INITIALIZER;
 static _Atomic uint64_t g_now = 1;
 static _Atomic uint64_t g_faults, g_preps;
+// Lichii: wall time (ns) in written() (lock wait included), in nvn_dirty_protect, and in the protection changes (nvn_direct_track_pages): nvn_dirty_times
+static _Atomic uint64_t g_t_written, g_t_protect, g_t_track;
+static uint64_t t_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+// Lichii: pages past a written page that one CPU write also disarms and logs as written (vka_draw.c sets it from DM_VK_SB_AHEAD at each sync). ftime1
+// 2026-11-30: ~2,500 writes a frame each cost a fault, the global lock and a protection change (6.4 ms a frame handling them, 4.2 ms of protection
+// changes); the game writes these pools in runs, so one change for many pages cuts them. The extra pages may not be written: they are copied or
+// uploaded again for nothing.
+static _Atomic int g_ahead;
+void nvn_dirty_set_ahead(int pages) { atomic_store_explicit(&g_ahead, pages < 0 ? 0 : pages, memory_order_relaxed); }
+void nvn_dirty_times(uint64_t* written_ns, uint64_t* protect_ns, uint64_t* track_ns) { *written_ns = atomic_load(&g_t_written); *protect_ns = atomic_load(&g_t_protect); *track_ns = atomic_load(&g_t_track); }
 // The generation of a page whose arming failed: writes to it may go unseen, so every texture over
 // it counts as written until a later arming of it succeeds (upstream's GEN_UNPROT).
 #define GEN_UNPROT UINT64_MAX
@@ -205,7 +216,8 @@ static void arm_pages(span_t* s, uintptr_t lo, uintptr_t hi, int on) {
         }
         if (open) {
             const uintptr_t run_lo = base + (run << PAGE_SHIFT), run_hi = base + (i << PAGE_SHIFT);
-            track_result(run_lo, run_hi, on, nvn_direct_track_pages(nvn_direct_guest_of(run_lo), run_hi - run_lo, on));
+            const uint64_t t0 = t_ns(); const int r = nvn_direct_track_pages(nvn_direct_guest_of(run_lo), run_hi - run_lo, on); atomic_fetch_add(&g_t_track, t_ns() - t0);
+            track_result(run_lo, run_hi, on, r);
             open = 0;
         }
     }
@@ -305,10 +317,11 @@ uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 
 void nvn_dirty_protect(const void* addr, size_t len) {
     if (!len) return;
-    const uintptr_t a = (uintptr_t)addr, lo = page_lo(a), hi = page_hi(a + len);
+    const uintptr_t a = (uintptr_t)addr, lo = page_lo(a), hi = page_hi(a + len); const uint64_t t0 = t_ns();
     pthread_mutex_lock(&g_mu);
     if (find_locked(a, len)) arm_shared(first_after(lo), lo, hi, 1);
     pthread_mutex_unlock(&g_mu);
+    atomic_fetch_add(&g_t_protect, t_ns() - t0);
 }
 
 // The page ranges written since the replay last took them (nvn_dirty_take): it re-uploads the
@@ -342,10 +355,17 @@ int nvn_dirty_take(nvn_dirty_range* out, int max) { return wlog_take(&g_wl[0], o
 int nvn_dirty_take_mirror(nvn_dirty_range* out, int max) { return wlog_take(&g_wl[1], out, max); }
 
 // A CPU write gives every span covering a touched page the same generation, then disarms the page.
-static void written(uintptr_t a, size_t len) {
+static void written(uintptr_t a, size_t len, int ahead) {
     if (!len) return;
-    const uintptr_t lo = page_lo(a), hi = page_hi(a + len);
+    const uintptr_t lo = page_lo(a); uintptr_t hi = page_hi(a + len);
     pthread_mutex_lock(&g_mu);
+    if (ahead > 0) {   // (only within the span the write is in, and only while its pages are armed)
+        const int i = first_after(lo);
+        span_t* s = i < g_nspans && g_spans[i]->lo <= a ? g_spans[i] : NULL;
+        if (s) { const uintptr_t base = page_lo(s->lo), end = page_hi(s->hi); uintptr_t e = hi;
+            for (int k = 0; k < ahead && e < end && s->armed[(e - base) >> PAGE_SHIFT]; k++) e += PAGE_SIZE;
+            hi = e; }
+    }
     const int first = first_after(lo);
     uint64_t g = 0;
     uintptr_t logged = lo;
@@ -370,8 +390,9 @@ static void written(uintptr_t a, size_t len) {
 }
 void mtl_pkg_stats(uint64_t* uploads, uint64_t* reuploads); // vka_tex.c
 void nvn_direct_cpu_written(uint64_t address, uint64_t size) {
-    const uint64_t n = atomic_fetch_add(&g_faults, 1) + 1;
-    written((uintptr_t)nvn_direct_host_of(address), size);
+    const uint64_t n = atomic_fetch_add(&g_faults, 1) + 1; const uint64_t t0 = t_ns();
+    written((uintptr_t)nvn_direct_host_of(address), size, atomic_load_explicit(&g_ahead, memory_order_relaxed));
+    atomic_fetch_add(&g_t_written, t_ns() - t0);
     if (n <= 4 || !(n & (n - 1))) {
         uint64_t uploads = 0, reuploads = 0;
         mtl_pkg_stats(&uploads, &reuploads);
@@ -381,7 +402,7 @@ void nvn_direct_cpu_written(uint64_t address, uint64_t size) {
 }
 void dm_guest_write_prepare(void* addr, size_t len) {
     atomic_fetch_add(&g_preps, 1);
-    written((uintptr_t)addr, len);
+    written((uintptr_t)addr, len, 0);
 }
 
 int nvn_dirty_since_span(const void* span, const void* addr, size_t len, uint64_t stamp) {

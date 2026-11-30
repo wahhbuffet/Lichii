@@ -89,9 +89,7 @@ public:
         scheduler.RequestGpuBusySample();
     }
 
-    [[nodiscard]] std::optional<double> GetGpuBusyMs() const override {
-        return scheduler.GpuBusyMs();
-    }
+    [[nodiscard]] std::optional<double> GetGpuBusyMs() const override; // direct NVN: the replay's GPU time
 
     // Enhanced platform-specific initialization
     void InitializePlatformSpecific();

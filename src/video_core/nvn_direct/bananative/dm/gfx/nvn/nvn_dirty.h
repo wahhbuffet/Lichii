@@ -16,6 +16,8 @@ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp); // Covered pa
 const void *nvn_dirty_span(const void *addr, size_t len);          // The tracked range holding the span (a handle to keep; NULL = untracked)
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since through a kept handle (rechecked, scanned again only if it no longer holds the span)
 int nvn_dirty_bounds_since(const void *span, const void *addr, size_t len, uint64_t stamp, size_t *lo, size_t *hi);   // the written byte range [lo, hi) since stamp, by pages; 0 = none
+void nvn_dirty_times(uint64_t *written_ns, uint64_t *protect_ns, uint64_t *track_ns);   // Lichii: cumulative wall ns in game-write handling, nvn_dirty_protect, protection changes
+void nvn_dirty_set_ahead(int pages);   // Lichii: a CPU write also disarms and logs up to this many armed pages after it (DM_VK_SB_AHEAD)
 void nvn_dirty_stats(uint64_t *faults, uint64_t *preps);           // Cumulative: number of page faults triggered by game writes, number of pages unprotected before host writes
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns);   // Cumulative: this module's mprotect call count, pages covered, time spent
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total); // Currently live slots, slot table high-water mark, total number of registrations

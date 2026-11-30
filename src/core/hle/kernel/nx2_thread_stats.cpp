@@ -89,6 +89,7 @@ namespace {
 struct Entry {
     std::unique_ptr<Counters> counters;
     Snapshot<ThreadFields> previous{};
+    Snapshot<ThreadFields> frame_previous{}; ///< FrameDelta's
 };
 
 std::mutex g_registry_mutex;
@@ -355,6 +356,41 @@ void OnStateChanged(KThread* thread, s64 now, bool was_waiting, bool now_runnabl
                            std::memory_order_relaxed);
         c->wait_since.store(now, std::memory_order_relaxed);
     }
+}
+
+std::string FrameDelta() {
+    static std::array<Snapshot<CoreFields>, Core::Hardware::NUM_CPU_CORES> cores_previous{};
+    const double ms_per_tick = 1e3 / static_cast<double>(Common::g_wall_clock.GetGuestCNTFRQ());
+    const auto ms = [&](u64 ticks) { return static_cast<double>(ticks) * ms_per_tick; };
+    std::vector<std::pair<Snapshot<ThreadFields>, const Counters*>> rows;
+    {
+        std::scoped_lock lk{g_registry_mutex};
+        for (auto& entry : g_registry) {
+            const auto d = Delta(entry.counters->totals, entry.frame_previous);
+            if (d[OnCore] != 0 || d[Ready] != 0) rows.emplace_back(d, entry.counters.get());
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first[OnCore] > b.first[OnCore]; });
+    u64 faults = 0, recompiles = 0, compiled = 0, clears = 0, lookups = 0;
+    for (size_t core = 0; core < g_cores.size(); ++core) {
+        const auto d = Delta(g_cores[core], cores_previous[core]);
+        faults += d[FastmemFaults]; recompiles += d[FastmemRecompiles]; compiled += d[BlocksCompiled];
+        clears += d[CacheClears]; lookups += d[BlockLookups];
+    }
+    std::string out = fmt::format("JIT: {} blocks compiled, {} lookups, {} cache clears, {} fastmem faults, {} recompiles", compiled,
+                                  lookups, clears, faults, recompiles);
+    for (size_t i = 0; i < rows.size() && i < 6; ++i) {
+        const auto& d = rows[i].first;
+        const u64 accounted = d[Poll] + d[HintSpin] + d[Memory];
+        u64 waited = 0;
+        for (size_t kind = 0; kind < Waits; ++kind) waited += d[WaitTicks + kind];
+        out += fmt::format("; t{} on core {:.2f} (game {:.2f}, polling {:.2f}, spin {:.2f}, cached memory {:.2f} in {}, outside JIT {:.2f} "
+                           "in {} SVCs), ready {:.2f}, waiting {:.2f}",
+                           rows[i].second->thread_id, ms(d[OnCore]), ms(d[Jit] > accounted ? d[Jit] - accounted : 0), ms(d[Poll]),
+                           ms(d[HintSpin]), ms(d[Memory]), d[MemoryCalls], ms(d[OnCore] > d[Jit] ? d[OnCore] - d[Jit] : 0), d[Svcs],
+                           ms(d[Ready]), ms(waited));
+    }
+    return out;
 }
 
 void OnPresent(KThread* client) {

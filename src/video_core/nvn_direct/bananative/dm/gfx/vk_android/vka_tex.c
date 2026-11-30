@@ -1998,8 +1998,9 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     const char *why = NULL;
     const int gpu = im && im->gpu_owned, ok = gpu && read_texels_gpu(im, level, layer0, r, dst, row, img, bw, bh, bpb, &why);
     const int lin = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
-    // DM_VK_RT_FENCE=2 waited only for the image's last write: every 64th read (its full wait costs ~0.2 ms a frame on average) is read again after everything submitted is done, and the two compared (a 2D region of up to 4 KB)
-    if (ok && VKA_ENV("DM_VK_RT_FENCE", 2) == 2 && !(atomic_fetch_add_explicit(&g_rt_nchk, 1, memory_order_relaxed) % 64)) {
+    // DM_VK_RT_CHECK=1 (live, default off) checks DM_VK_RT_FENCE=2, which waited only for the image's last write: every 64th read is read again after everything submitted is done, and
+    // the two compared (a 2D region of up to 4 KB). Off by default: that wait drains the GPU on the game's thread, one ~45 ms frame every 64 (calldiff4); 0 of ~480 checks differed
+    if (ok && VKA_ENV("DM_VK_RT_CHECK", 0) && VKA_ENV("DM_VK_RT_FENCE", 2) == 2 && !(atomic_fetch_add_explicit(&g_rt_nchk, 1, memory_order_relaxed) % 64)) {
         const size_t wb = (size_t)((r->width + bw - 1) / bw) * (size_t)bpb, hb = (size_t)((r->height + bh - 1) / bh); uint8_t again[4096]; const char *w2;
         if ((r->depth <= 1) && wb * hb <= sizeof again && mtl_wait_acq(mtl_last_fence(), 2000000000ull) && read_texels_gpu(im, level, layer0, r, again, wb, wb * hb, bw, bh, bpb, &w2)) {
             int same = 1; for (size_t y = 0; y < hb && same; y++) same = !memcmp(dst + y * row, again + y * wb, wb);

@@ -977,4 +977,17 @@ VideoCore::DlssStatus RendererVulkan::GetDlssStatus() const {
 }
 #endif
 
+std::optional<double> RendererVulkan::GetGpuBusyMs() const {
+    auto host = scheduler.GpuBusyMs();
+    if (!device.IsNvnDirect()) {
+        return host;
+    }
+    // Direct NVN submits on its own queue, which the scheduler's timestamps never see: add the replay's GPU time
+    const double replay = nvn_direct_gpu_busy_ms();
+    if (replay < 0) {
+        return host;
+    }
+    return replay + host.value_or(0.0);
+}
+
 } // namespace Vulkan
