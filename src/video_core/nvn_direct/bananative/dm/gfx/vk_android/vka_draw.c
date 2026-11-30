@@ -1018,7 +1018,7 @@ static int vc_dyn_ok(uint32_t f, uint64_t bytes) {
     if (used + bytes > ((uint64_t)VKA_ENV("DM_VK_VB_DYN_MB", 8) << 20)) return 0;
     used += bytes; g_vc_dyn++; g_vc_dyn_bytes += bytes; return 1;
 }
-// DM_VK_VB_SHARE (live, default 0): a range not copied yet (or copied on its own) is served from a copy that contains it. The copies are indexed by the 4 MiB blocks they cover
+// DM_VK_VB_SHARE (live, default 1): a range not copied yet (or copied on its own) is served from a copy that contains it. The copies are indexed by the 4 MiB blocks they cover
 // (8 ways a block, the largest kept; entries are checked when read, so a stale way costs nothing). Only the first bind of a range in a submission looks (a hit is kept as a link).
 // The shared copy is a range like any other, so it is checked for CPU writes and GPU writes over all its bytes and refreshed or put in cooldown as a whole; if it refuses, the range
 // falls back to its own copy. The offset into it is a multiple of 16 (the vertex alignment the guest's own address had).
@@ -1072,7 +1072,7 @@ static int vc_bind(uint64_t addr, uint64_t size, VkBuffer *b, VkDeviceSize *o) {
     }
     #undef VC_NO
     e->last = f;
-    if (VKA_ENV("DM_VK_VB_SHARE", 0)) {   // served by a copy that contains the range (found at the first bind in a submission, kept while it holds)
+    if (VKA_ENV("DM_VK_VB_SHARE", 1)) {   // served by a copy that contains the range (found at the first bind in a submission, kept while it holds)
         vc_ent *c = e->shi ? &g_vc[e->shi - 1] : NULL;
         if (c && !(c->live && c->off != VC_NONE && c->addr == e->sha && c->size == e->shs)) c = NULL;
         if (c && (int32_t)(c->cool - f) > 0) g_vb_sh_cooled++;
@@ -1116,7 +1116,7 @@ static int vc_serve(vc_ent *e, uint32_t f, VkBuffer *b, VkDeviceSize *o, int qui
             const int fresh = e->off == VC_NONE; int why; g_vc_prebar = 1; const int ok = vc_copy(e, 1, 0, e->size, f, &why); g_vc_prebar = 0;
             if (!ok) { e->msub = 0; e->why = (uint8_t)why; VC_NO(why); }
             used += e->size; g_vb_gwr[0]++; g_vb_gwr_bytes += e->size; g_vc_hit++;
-            if (fresh) { g_vc_new++; if (VKA_ENV("DM_VK_VB_SHARE", 0)) vc_ix_add(e); } else g_vc_rgpu++;
+            if (fresh) { g_vc_new++; if (VKA_ENV("DM_VK_VB_SHARE", 1)) vc_ix_add(e); } else g_vc_rgpu++;
             e->gwchk = g_vc_gwgen; e->mok = 1; e->fence = vka_rp_fence(); *b = g_vc_buf; *o = e->off; return 1;
         }
         if (!quiet) g_vb_gwr[2]++;
@@ -1128,7 +1128,7 @@ static int vc_serve(vc_ent *e, uint32_t f, VkBuffer *b, VkDeviceSize *o, int qui
         const int fresh = e->off == VC_NONE;
         if (!fresh && !vc_dyn_ok(f, full ? e->size : hi - lo) && vc_churn(e, f)) { g_vb_cool[1]++; e->why = VW_CHURN; VC_NO(VW_CHURN); }
         int why; if (!vc_copy(e, full, lo, hi, f, &why)) { e->msub = 0; e->why = (uint8_t)why; VC_NO(why); }   // (not memoized: the next bind tries again)
-        if (fresh) { g_vc_new++; if (VKA_ENV("DM_VK_VB_SHARE", 0)) vc_ix_add(e); } else if (gw == 1) g_vc_rgpu++; else if (full) g_vc_rep++; else g_vc_rcpu++;
+        if (fresh) { g_vc_new++; if (VKA_ENV("DM_VK_VB_SHARE", 1)) vc_ix_add(e); } else if (gw == 1) g_vc_rgpu++; else if (full) g_vc_rep++; else g_vc_rcpu++;
         // flicker bisect: DM_VK_VB_LATE=1 serves a copy made or refreshed in this submission only from the next one on (guest RAM until then)
         if (VKA_ENV("DM_VK_VB_LATE", 0)) { e->gwchk = g_vc_gwgen; e->why = VW_BATCH; VC_NO(VW_BATCH); }
     }
