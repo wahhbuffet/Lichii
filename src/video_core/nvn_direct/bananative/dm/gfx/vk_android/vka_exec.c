@@ -83,6 +83,19 @@ static _Atomic uint64_t g_fstart[64], g_fstart_f[64];   // when the replay began
 static uint64_t g_job_frame; static int g_job_frame_set;   // the frame of the submission the worker replays (vka_exec_sub_frame)
 void vka_exec_sub_frame(uint64_t f) { g_job_frame = f; g_job_frame_set = 1; }
 uint64_t vka_frame_start_ns(uint64_t f) { unsigned k = f % 64; return atomic_load(&g_fstart_f[k]) == f ? atomic_load(&g_fstart[k]) : 0; }   // now_ns; 0 = not known (vka_perf.c)
+// Lichii: bytes the game's buffer copies, fills, inline updates and buffer <-> image copies move (per kind: ops, bytes), in the replay statistics line. Every buffer is in the placed
+// guest RAM pool (imported host memory), every image is device-local, so the host / device split is the kind: buffer ops stay in host memory, buffer -> image goes host to device,
+// image -> buffer goes back, an inline update goes scratch (upload arena) to host memory
+static uint64_t g_cpb[5][2];
+static void cp_stats(char *b, size_t n, double frames) {
+    static uint64_t p[5][2]; static const char *nm[5] = {"buffer → buffer", "fill", "inline update", "buffer → image", "image → buffer"};
+    size_t w = 0; b[0] = 0;
+    for (int i = 0; i < 5; i++) {
+        if (frames > 0 && g_cpb[i][0] != p[i][0] && w < n)
+            w += (size_t)snprintf(b + w, n - w, "%s%s %.0f (%.1f KiB)", w ? ", " : "buffer ops per frame (guest RAM = host memory; images device-local): ", nm[i], (g_cpb[i][0] - p[i][0]) / frames, (g_cpb[i][1] - p[i][1]) / frames / 1024.0);
+        p[i][0] = g_cpb[i][0]; p[i][1] = g_cpb[i][1];
+    }
+}
 void mtl_set_frame(uint64_t f) {
     g_frame = f; vka_ctl_frame(f);
     { if (atomic_load_explicit(&vka_synclog_n, memory_order_relaxed) > 0) VLOG("sync frame %llu begins at %.2f ms", (unsigned long long)f, (now_ns() % 1000000000000ull) / 1e6); }
@@ -99,9 +112,11 @@ void mtl_set_frame(uint64_t f) {
           vka_enc_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           vka_floor_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb);
           vka_rp_bar_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
+          { void vka_rp_why_stats(char *b, size_t n, double frames); vka_rp_why_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb); }
           { void vka_bar_stats(char *b, size_t n, double frames); char bb[900]; vka_bar_stats(bb, sizeof bb, n); if (bb[0]) VLOG("%s", bb); }   // Lichii: where the full barriers come from, and the DM_VK_BAR_* reductions
           { void vka_vc_stats(char *b, size_t n, double frames); char vb[1200]; vka_vc_stats(vb, sizeof vb, n); if (vb[0]) VLOG("%s", vb); }
           { uint32_t vka_scratch_flight(uint64_t *bytes); uint64_t sb; uint32_t sn = vka_scratch_flight(&sb), tn; uint64_t tb = vka_scratch_bytes(&tn); VLOG("scratch (DM_VK_SCRATCH_SHARE): %u blocks / %.0f MiB in flight, %u blocks / %.0f MiB held", sn, sb / 1048576.0, tn, tb / 1048576.0); }
+          { void vka_xb_stats(char *b, size_t n, double frames); char xq[700]; vka_xb_stats(xq, sizeof xq, n); if (xq[0]) VLOG("%s", xq); }   // Lichii: DM_VK_XP_UB_BAR / DM_VK_XP_SB_BAR
           { void vka_drv_memo_stats(char *b, size_t n); vka_drv_memo_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb); }
           { void vka_rt_stats(char *b, size_t n, double frames); vka_rt_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb); } }
         { static uint64_t m0, fb0, h0, w0[6], mu0; uint64_t w[6], mu = atomic_load(&g_oq_multi); for (int i = 1; i < 6; i++) w[i] = atomic_load(&g_oq_why[i]); uint64_t m = atomic_load(&g_oq_meas), fb = atomic_load(&g_oq_fell), h = atomic_load(&g_oq_hid);
@@ -109,6 +124,7 @@ void mtl_set_frame(uint64_t f) {
           if (m + fb) VLOG("occlusion fall backs (last 300 frames): %llu no pass open at the report, %llu pass ended mid-interval, %llu pool full, %llu result unavailable, %llu over 16 segments, %llu other; %llu measured over several passes", (unsigned long long)(w[1] - w0[1]), (unsigned long long)(w[2] - w0[2]), (unsigned long long)(w[3] - w0[3]), (unsigned long long)(w[4] - w0[4]), (unsigned long long)(w[5] - w0[5]), (unsigned long long)((fb - fb0) - (w[1] - w0[1]) - (w[2] - w0[2]) - (w[3] - w0[3]) - (w[4] - w0[4]) - (w[5] - w0[5])), (unsigned long long)(mu - mu0));
           for (int i = 1; i < 6; i++) w0[i] = w[i]; mu0 = mu;
           m0 = m; fb0 = fb; h0 = h; }
+        { char cs[500]; cp_stats(cs, sizeof cs, n); if (cs[0]) VLOG("%s", cs); }
         f0 = f; d0 = g_stat_draws; rp0 = vka_n_rp; b0 = vka_n_bar; ub0 = g_n_ub; s0 = g_n_sub; r0 = g_rec_ns; o0 = g_stat_ops; pc0 = g_n_pclear; ch0 = g_n_chunks;
     }
 }
@@ -349,6 +365,14 @@ double vka_gpu_span_ms(uint64_t f) {
     if (atomic_load(&g_gpu[k].frame) != f || atomic_load(&g_gpu[k].pending)) return -1;
     return atomic_load(&g_gpu[k].span) / 1e6;
 }
+// Lichii: the overlay's GPU % (nvn_direct.h). The newest frame seen in the ring, then up to 4 completed frames counted back from it
+double nvn_direct_gpu_busy_ms(void) {
+    uint64_t fmax = 0;
+    for (unsigned i = 0; i < GRING; i++) { uint64_t f = atomic_load(&g_gpu[i].frame); if (f > fmax) fmax = f; }
+    double sum = 0; int n = 0;
+    for (uint64_t f = fmax; f + GRING > fmax && f > 0 && n < 4; f--) { double g = mtl_gpu_ms(f); if (g >= 0) { sum += g; n++; } }
+    return n ? sum / n : -1;
+}
 int mtl_gpu_span(uint64_t f, uint64_t *t0, uint64_t *t1) { (void)f; if (t0) *t0 = 0; if (t1) *t1 = 0; return 0; }   // GPU ticks are not on the host clock (no calibrated timestamps yet)
 
 void vka_perf_thread(int nice);   // vka_perf.c
@@ -545,6 +569,7 @@ static inline void chunk_check(void) {
 }
 static uint64_t g_cur_fence;   // the fence of the submission being replayed, reserved before it (vka_worker.c); 0 = reserved at its commit
 uint64_t vka_rp_fence(void) { return g_cur_fence ? g_cur_fence : vka_fence_last() + 1; }   // Lichii: the fence this submission commits with (vka_draw.c vc_bind: a copy's last reader)
+int vka_rp_vkqueue(void) { return g_qi; }   // Lichii: the Vulkan queue of the submission being recorded (vka_draw.c DM_VK_SB_MIRROR: readers and writers per queue)
 uint64_t vka_rp_sub_commit(uint64_t reserved) {
     const uint64_t xc = xp_t0();
     uint64_t fence = reserved ? reserved : vka_fence_next(); g_cur_fence = 0;
@@ -616,7 +641,7 @@ void mtl_drain(void) { vka_pso_pause(1); vka_pso_save(1); mtl_present_flush(); m
 
 // ---------- Buffers ----------
 static void buf_copy(uint64_t src, uint64_t dst, uint64_t n) {
-    vka_tex_gw_copy(src, dst, n);
+    vka_tex_gw_copy(src, dst, n); g_cpb[0][0]++; g_cpb[0][1] += n;
     while (n) {
         VkBuffer sb, db; VkDeviceSize so, dof;
         uint64_t a = vka_addr_run(src, n, &sb, &so), b = vka_addr_run(dst, n, &db, &dof), k = a < b ? a : b;
@@ -626,7 +651,7 @@ static void buf_copy(uint64_t src, uint64_t dst, uint64_t n) {
     }
 }
 static void buf_fill(uint64_t dst, uint64_t n, uint32_t value) {
-    vka_tex_gw_fill(dst, n, value);
+    vka_tex_gw_fill(dst, n, value); g_cpb[1][0]++; g_cpb[1][1] += n;
     if ((dst | n) & 3) { VRED_ONCE("buffer fill at %#llx of %llu bytes is not 4-byte aligned", (unsigned long long)dst, (unsigned long long)n); return; }
     while (n) {
         VkBuffer b; VkDeviceSize o; uint64_t k = vka_addr_run(dst, n, &b, &o);
@@ -635,7 +660,7 @@ static void buf_fill(uint64_t dst, uint64_t n, uint32_t value) {
     }
 }
 static void buf_update(const void *data, uint64_t dst, uint64_t n) {   // inline data, in GPU order: through scratch memory
-    vka_tex_gw_update(dst, n, data);
+    vka_tex_gw_update(dst, n, data); g_cpb[2][0]++; g_cpb[2][1] += n;
     vka_span s; if (!n || !vka_scratch(n, 16, &s)) return;
     memcpy(s.ptr, data, n);
     for (uint64_t done = 0; done < n;) {
@@ -721,6 +746,12 @@ void vka_clear_outside(const vka_pclear *c) {
         else clear_rect(im, im->f.vk, c->asp, c->lv, c->l0, c->nl, c->rc, &val);
     }
     vka_barrier(g_cb);
+}
+// DM_VK_DISCARD: marks the image bound at the discarded index (-1: the depth/stencil target); rp_begin takes the mark (vka_draw.c)
+static void disc_mark(const p_discard *d) {
+    const tex_t *t = d->index < 0 ? S.rt.depth : d->index < S.rt.n && d->index < 8 ? S.rt.color[d->index] : NULL; if (!t) return;
+    vka_disc_hold = 1; vka_img *im = vka_tex_get(t, g_cb); vka_disc_hold = 0;
+    if (im) im->discarded = 1;
 }
 static void clear_color(const p_clear_color *c) {
     vka_rp_prep_clear(&S.rt, S.has_rt);
@@ -892,6 +923,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     // One region: array layers lie bufferRowLength × bufferImageHeight texels apart (img bytes), as 3D slices do
     const VkBufferImageCopy rg = {bounce ? s.off : o, (uint32_t)(row / f->bpb * f->bw), (uint32_t)(img / row * f->bh),
         {asp, lv, is3d ? 0 : l0 + (uint32_t)c->r.zoffset, is3d ? 1 : (uint32_t)nz}, {c->r.xoffset, c->r.yoffset, is3d ? c->r.zoffset : 0}, {(uint32_t)c->r.width, (uint32_t)c->r.height, is3d ? (uint32_t)nz : 1}};
+    g_cpb[to_tex ? 3 : 4][0]++; g_cpb[to_tex ? 3 : 4][1] += span;
     if (to_tex) { vk.vkCmdCopyBufferToImage(g_cb, bounce ? s.buf : b, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg); vka_img_written(im); }
     else {
         vka_tex_gw_opaque(c->src, span);
@@ -1266,12 +1298,13 @@ static void walk(walk_t *w) {
         const void *a = p + 8;
         int bar_kept = 0;   // a game barrier taken inside the open pass (vka_rp_game_barrier): no pass end, no full barrier
         if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) chunk_check();   // before a draw that opens a new pass
-        switch (h.op) { case OP_BARRIER: case OP_SET_RT: case OP_SCISSOR: case OP_DEBUG_LABEL: case OP_BEGIN: case OP_END: case OP_JUMP: case OP_CALL: break; default: bclean = ~0ull; }   // only these record no work
+        switch (h.op) { case OP_BARRIER: case OP_SET_RT: case OP_SCISSOR: case OP_DEBUG_LABEL: case OP_BEGIN: case OP_END: case OP_JUMP: case OP_CALL: case OP_DISCARD: break; default: bclean = ~0ull; }   // only these record no work
         switch (h.op) {   // a render pass a draw opened stays open across draws and state; anything else closes it first
         case OP_END: case OP_BEGIN: case OP_JUMP: case OP_CALL: case OP_SIGNAL_EVENT: case OP_REPORT_COUNTER: case OP_FENCE_SYNC: case OP_RENDER_COND: case OP_RESET_COUNTER:
         case OP_SCISSOR: case OP_COPY_STRIDE: case OP_DRAW: case OP_DRAW_IDX: case OP_ENABLE_COND: break;
         case OP_DEBUG_LABEL: if (g_cb && V.label_begin && ((const p_debug_label *)a)->what != LABEL_MARKER) vka_rp_end(); break;   // (a group begins and ends outside passes)
         case OP_SET_RT: if (g_cb && !vka_pass_keep()) vka_rp_end(); break;
+        case OP_DISCARD: if (g_cb) vka_rp_end(); break;   // the pass that drew into the target ends here: a flag set under an open pass would reach a much later load
         case OP_BARRIER: if (g_cb) { int32_t bits; memcpy(&bits, a, 4); bar_kept = vka_rp_game_barrier((uint32_t)bits);
                 if (!bar_kept) { int was = vka_rp_is_open(); vka_rp_end(); if (was && !vka_nan_on() && !VKA_ENV("DM_VK_BAR_PASSEND", 0)) bclean = vka_n_bar; } } break;   // (a pass end's barrier is the last thing recorded: the game barrier's own below is the same barrier again)
         case OP_CLEAR_COLOR: case OP_CLEAR_DS: break;   // the pass is ended by the next draw over other targets, or the clear (vka_rp_clear)
@@ -1325,6 +1358,7 @@ static void walk(walk_t *w) {
         case OP_SET_RT: S.rt = *(const p_set_rt *)a; S.has_rt = 1; break;
         case OP_SCISSOR: S.sc = *(const p_scissor *)a; S.has_sc = 1; break;
         case OP_COPY_STRIDE: { const p_copy_stride *cs = a; if (cs->image) S.copy_img_stride = cs->stride; else S.copy_stride = cs->stride; break; }
+        case OP_DISCARD: if (g_cb && VKA_ENV("DM_VK_DISCARD", 0) && S.has_rt) disc_mark(a); break;
         case OP_CLEAR_COLOR: if (g_cb) clear_color(a); break;
         case OP_CLEAR_DS: if (g_cb) clear_ds(a); break;
         case OP_CLEAR_TEX: if (g_cb) clear_tex(a); break;

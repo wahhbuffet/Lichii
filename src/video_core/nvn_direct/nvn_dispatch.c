@@ -274,7 +274,11 @@ int nvn_direct_call_blocks(int slot, const uint64_t x[8]) {
     if (!strcmp(name, "nvnWindowAcquireTexture") || !strcmp(name, "nvnQueueAcquireTexture")) {
         const win_t* const w = host_ptr(x[name[3] == 'W' ? 0 : 1]);
         const NVNtexture* const t = w->ntex ? w->tex[w->next % w->ntex] : NULL;
-        return t && nvn_direct_present_composite_pending(((const tex_t*)t)->serial);
+        if (t && nvn_direct_present_composite_pending(((const tex_t*)t)->serial)) return 1;
+        // DM_NVN_ACQUIRE_WAIT=1 (port of upstream 1e5c36152d, default off): also until the GPU is done with the frame that last presented this texture
+        static int acq = -1; if (acq < 0) { const char* e = getenv("DM_NVN_ACQUIRE_WAIT"); acq = e && *e == '1'; }
+        const uint64_t f = acq && w->ntex > 0 ? w->pfence[w->next % w->ntex] : 0;
+        return f && !mtl_wait_acq(f, 0);
     }
     // A texture the GPU wrote is read back once what was submitted before the read is done (the game waited for its own work; the replay may still be behind it)
     if (!strcmp(name, "nvnTextureReadTexels") || !strcmp(name, "nvnTextureReadTexelsStrided"))

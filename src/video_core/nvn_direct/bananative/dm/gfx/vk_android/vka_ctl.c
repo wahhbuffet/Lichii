@@ -152,7 +152,7 @@ static void ab_frame(uint64_t f) {
     static char spec[512]; static int np = -1, cur = -1; static uint64_t len;
     if (np < 0) { const char *e = getenv("DM_VK_AB"); np = 0; if (!e || !*e) return;
                   snprintf(spec, sizeof spec, "%s", e); np = 1; for (const char *c = spec; *c; c++) np += *c == '|';
-                  len = (uint64_t)VKA_ENV("DM_VK_AB_FRAMES", 900); if (len < 120) len = 120;
+                  len = (uint64_t)VKA_ENV("DM_VK_AB_FRAMES", 900); if (len < 1) len = 1;   // Lichii: 1 = alternate every frame (a stats line's 60 frames then span several phases)
                   VLOG("ctl: A/B cycle of %d phases, %llu frames each: %s", np, (unsigned long long)len, spec); }
     if (!np) return;
     if (f % len == len - 1) atomic_store(&g_stats, 1);

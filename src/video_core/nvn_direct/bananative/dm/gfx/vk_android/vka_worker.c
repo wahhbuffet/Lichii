@@ -23,6 +23,7 @@
 #include <time.h>
 uint64_t vka_frame(void);
 void vka_exec_sub_frame(uint64_t f);
+void dkb_cpu_trace_register_nvn_replay(void);   // common/dkb_cpu_trace.cpp
 static uint64_t wns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 // Where the time goes (logged every 300 presents): the worker busy replaying, idle waiting for a job; the game waiting for room in the queue
 static uint64_t g_busy_ns, g_idle_ns, g_room_ns, g_sub_ns;
@@ -69,6 +70,7 @@ static void aff_check(void) {
 }
 static void *worker_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-replay");
+    dkb_cpu_trace_register_nvn_replay();   // Lichii: counted in the overlay's CPU %
     for (;;) {
         uint64_t t0 = wns();
         pthread_mutex_lock(&g_mu);

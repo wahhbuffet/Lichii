@@ -166,6 +166,7 @@ static int init_once(void) {
     float prio = 1.f;
     // One Vulkan queue per NVN queue. Lichii: every queue of the family Lichii made, up to NVN_DIRECT_MAX_QUEUES (Ocarina of Time keeps six NVN queues)
     V.nq = (int)(fam_queues < NVN_DIRECT_MAX_QUEUES ? fam_queues : NVN_DIRECT_MAX_QUEUES); if (V.nq < 1) V.nq = 1;
+    { const char *e = getenv("DM_VK_QUEUES"); int n = e ? atoi(e) : 0; if (n > 0 && n < V.nq) V.nq = n; }   // (0, the default: every queue; 1 or 2: the single-queue replay)
     float prios[4] = {1.f, 1.f, 1.f, 1.f}; (void)prio;
     (void)prios; (void)dext; (void)ndext;
     V.dev = g_adopt.device;   // Lichii's device (see above)
@@ -583,8 +584,8 @@ int vka_complete_stop(uint64_t timeout_ns) {
 // Blocks of host-visible memory handed out linearly. Two owners: the submission being recorded (class 0: the blocks retire at its fence, vka_scratch_retire) and the
 // open upload batch (class 1, while vka_scr_up is set on the calling thread: the blocks retire at the batch's value on the upload timeline, vka_up_flush). A block goes
 // back to use once that value is reached
-typedef struct sblk { struct sblk *next; VkBuffer buf; VkDeviceMemory mem; uint8_t *ptr; VkDeviceSize size, used; uint64_t fence; int up; } sblk;
-static sblk *g_open[2], *g_busy;
+typedef struct sblk { struct sblk *next; VkBuffer buf; VkDeviceMemory mem; uint8_t *ptr; VkDeviceSize size, used; uint64_t fence; int up, bar; } sblk;
+static sblk *g_open[3], *g_busy;   // [2]: the BAR ring (vka_bar_scratch): class 2, retired with class 0, its blocks in DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory
 static _Atomic uint64_t g_scratch_bytes; static _Atomic uint32_t g_scratch_n;
 static pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
 _Thread_local int vka_scr_up;
@@ -598,18 +599,19 @@ static uint64_t up_done(void) {   // the upload timeline's value (every batch co
     uint64_t v = 0; if (g_utl) vk.vkGetSemaphoreCounterValue(V.dev, g_utl, &v); return v;
 }
 static int sblk_idle(const sblk *b, uint64_t done, uint64_t udone) { return b->fence <= (b->up ? udone : done); }
-static sblk *sblk_new(VkDeviceSize n) {
-    sblk *b = calloc(1, sizeof *b); b->size = n;
+static sblk *sblk_new(VkDeviceSize n, int bar) {
+    sblk *b = calloc(1, sizeof *b); b->size = n; b->bar = bar;
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                                                     VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT};   // (Lichii: indirect mesh draws' converted records, vka_draw.c mesh_records)
     if (vk.vkCreateBuffer(V.dev, &bi, NULL, &b->buf)) { free(b); return NULL; }
     VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, b->buf, &mr);
-    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
-    if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    uint32_t t = bar ? vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)
+                     : vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
+    if (t == UINT32_MAX && !bar) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = t};
     void *p = NULL;
     if (t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &b->mem) || vk.vkBindBufferMemory(V.dev, b->buf, b->mem, 0) || vk.vkMapMemory(V.dev, b->mem, 0, VK_WHOLE_SIZE, 0, &p)) {
-        VRED("scratch block of %llu bytes not allocated", (unsigned long long)n); if (b->mem) vk.vkFreeMemory(V.dev, b->mem, NULL); vk.vkDestroyBuffer(V.dev, b->buf, NULL); free(b); return NULL; }
+        if (!bar) VRED("scratch block of %llu bytes not allocated", (unsigned long long)n); if (b->mem) vk.vkFreeMemory(V.dev, b->mem, NULL); vk.vkDestroyBuffer(V.dev, b->buf, NULL); free(b); return NULL; }
     b->ptr = p; atomic_fetch_add(&g_scratch_bytes, n); atomic_fetch_add(&g_scratch_n, 1); vka_mem_grew(n); return b;
 }
 uint64_t vka_scratch_bytes(uint32_t *blocks) { if (blocks) *blocks = atomic_load(&g_scratch_n); return atomic_load(&g_scratch_bytes); }
@@ -637,29 +639,39 @@ static void sblk_trim(uint64_t done, uint64_t udone) {
         } else { if (id) idle += b->size; pp = &b->next; }
     }
 }
-int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
+static int scr_take(int c, VkDeviceSize n, VkDeviceSize align, vka_span *out) {   // c: 0 submission, 1 upload batch, 2 BAR ring
     if (!align) align = 16;
-    int c = vka_scr_up ? 1 : 0;
     pthread_mutex_lock(&g_smu);
     sblk *b = g_open[c];
     VkDeviceSize o = b ? (b->used + align - 1) / align * align : 0;
     if (!b || o + n > b->size) {
         // Best fit among the idle blocks (a 144 MiB block kept for a 1 KB request stays alive), then the idle ones beyond the budget freed
         uint64_t done = vka_done(), udone = up_done(); sblk **best = NULL;
-        for (sblk **pp = &g_busy; *pp; pp = &(*pp)->next) if ((*pp)->size >= n && sblk_idle(*pp, done, udone) && (!best || (*pp)->size < (*best)->size)) best = pp;
+        for (sblk **pp = &g_busy; *pp; pp = &(*pp)->next) if ((*pp)->bar == (c == 2) && (*pp)->size >= n && sblk_idle(*pp, done, udone) && (!best || (*pp)->size < (*best)->size)) best = pp;
         b = NULL; if (best) { b = *best; *best = b->next; }
         sblk_trim(done, udone);
-        if (!b) b = sblk_new(n > (16u << 20) ? (n + 0xFFFF) & ~(VkDeviceSize)0xFFFF : 16u << 20);
+        if (!b) b = sblk_new(n > (16u << 20) ? (n + 0xFFFF) & ~(VkDeviceSize)0xFFFF : 16u << 20, c == 2);
         if (!b) { pthread_mutex_unlock(&g_smu); return 0; }
-        b->used = 0; b->up = c; b->next = g_open[c]; g_open[c] = b; o = 0;
+        b->used = 0; b->up = c == 1; b->next = g_open[c]; g_open[c] = b; o = 0;
     }
     b->used = o + n; *out = (vka_span){b->buf, b->ptr + o, o};
-    if (c) g_ubytes += n;
+    if (c == 1) g_ubytes += n;
     pthread_mutex_unlock(&g_smu);
     return 1;
 }
+int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out) { return scr_take(vka_scr_up ? 1 : 0, n, align, out); }
+// Lichii (DM_VK_XP_UB_BAR / DM_VK_XP_SB_BAR): the same ring in DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory (BAR / VRAM), retired with the submission (class 0). 0 = no such memory
+// (logged once, never tried again): the caller takes its old path
+int vka_bar_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out) {
+    static _Atomic int dead;
+    if (atomic_load_explicit(&dead, memory_order_relaxed)) return 0;
+    if (scr_take(2, n, align, out)) return 1;
+    if (!atomic_exchange(&dead, 1)) VRED("no DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory for the BAR ring (%llu bytes asked): DM_VK_XP_UB_BAR / DM_VK_XP_SB_BAR fall back to guest RAM", (unsigned long long)n);
+    return 0;
+}
 static void retire(int c, uint64_t value) {
     pthread_mutex_lock(&g_smu);
+    if (!c) while (g_open[2]) { sblk *b = g_open[2]; g_open[2] = b->next; b->fence = value; b->next = g_busy; g_busy = b; }   // (the BAR ring's blocks: no SHARE)
     // Lichii: DM_VK_SCRATCH_SHARE (live, default 1): the submission's newest block, if under half used, stays open for the next submission (class 0 only) with its fence raised
     // to this one, so it is reusable only once the LATEST submission that wrote into it is done. Only the head takes allocations: older open blocks go busy as before.
     // Upload staging (class 1) is unchanged. Before, every submission took a 16 MiB block of its own: 64 slots in flight = ~1 GiB
@@ -677,7 +689,7 @@ void vka_scratch_retire(uint64_t fence) { retire(0, fence); }
 uint32_t vka_scratch_flight(uint64_t *bytes) {
     uint64_t done = vka_done(), udone = up_done(), by = 0; uint32_t n = 0;
     pthread_mutex_lock(&g_smu);
-    for (int c = 0; c < 2; c++) for (sblk *b = g_open[c]; b; b = b->next) { n++; by += b->size; }
+    for (int c = 0; c < 3; c++) for (sblk *b = g_open[c]; b; b = b->next) { n++; by += b->size; }
     for (sblk *b = g_busy; b; b = b->next) if (!sblk_idle(b, done, udone)) { n++; by += b->size; }
     pthread_mutex_unlock(&g_smu);
     if (bytes) *bytes = by;
@@ -849,7 +861,7 @@ void vka_destroy(void) {
     vka_pso_destroy(); vka_rc_destroy(); vka_shader_destroy();
     vka_tex_destroy(); vka_imem_destroy(); vks_destroy();
     vka_mem_destroy();
-    for (sblk *l[3] = {g_open[0], g_open[1], g_busy}, **p = l; p < l + 3; p++)
+    for (sblk *l[4] = {g_open[0], g_open[1], g_open[2], g_busy}, **p = l; p < l + 4; p++)
         for (sblk *b = *p, *n; b; b = n) { n = b->next; vk.vkUnmapMemory(V.dev, b->mem); vk.vkDestroyBuffer(V.dev, b->buf, NULL); vk.vkFreeMemory(V.dev, b->mem, NULL); free(b); }
     if (g_upool) vk.vkDestroyCommandPool(V.dev, g_upool, NULL);
     if (g_utl) vk.vkDestroySemaphore(V.dev, g_utl, NULL);

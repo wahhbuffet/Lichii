@@ -4,6 +4,7 @@
 #include "nvn_direct_front.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 _Static_assert(DMSH_C2_TEX + DMSH_C2_ROW * DMSH_C2_TEX_SLOTS == DMSH_C2_SEPTEX && DMSH_C2_SEPTEX + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS == DMSH_C2_SAMP
@@ -18,6 +19,8 @@ uint64_t vka_c2_handle(const vka_bstate *s, int st, unsigned b) {
     if (b >= DMSH_C2_SAMP && b < DMSH_C2_SAMP + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS && !((b - DMSH_C2_SAMP) % DMSH_C2_ROW)) return s->samp[st][(b - DMSH_C2_SAMP) / DMSH_C2_ROW];
     return 0;
 }
+// Lichii: the extra guest read for vka_res.dsize only when DM_VK_SB_VC is set at launch (it is an experiment; a live A/B still needs it set, to 0, to read sizes)
+static int sb_dsize(void) { static int v = -1; if (v < 0) v = getenv("DM_VK_SB_VC") != NULL || getenv("DM_VK_SB_MIRROR_BOUND") != NULL; return v; }
 static uint64_t ubo_word(const vka_bstate *s, int st, int reg, unsigned off, unsigned n, vka_read_fn rd, void *ctx) {
     uint64_t v = 0;
     if (reg < 0 || reg >= 16 || !s->ubo[st][reg].addr || !rd) return 0;
@@ -83,12 +86,12 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
                 break; }
             case DMSH_VK_KIND_SBUF_UBO: {
                 uint64_t a = noslot ? 0 : ubo_word(s, st, reg, b->off, 8, rd, ctx);
-                if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk
+                if (a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; if (sb_dsize()) r.dsize = (uint32_t)ubo_word(s, st, reg, b->off + 8, 4, rd, ctx); }   // the size is not known: to the end of the chunk
                 break; }
             case VKA_KIND_SBUF_IND: case VKA_KIND_SBUF_UBO_IND: case VKA_KIND_UBO_PTR_IND: {   // Lichii: the address is the word at the pointer + soff, read as the CPU sees it now
                 uint64_t p = noslot ? 0 : b->kind == VKA_KIND_SBUF_IND ? (reg < 16 ? s->ssbo[st][reg].addr : 0) : b->kind == VKA_KIND_UBO_PTR_IND ? (reg < 16 ? s->ubo[st][reg].addr : 0)
                            : ubo_word(s, st, reg, b->off, 8, rd, ctx), a = 0;
-                if (p && rd && rd(ctx, p + b->soff, &a, 8) && a) { r.what = VKA_R_BUF; r.addr = a; r.size = 0; }   // the size is not known: to the end of the chunk
+                if (p && rd && rd(ctx, p + b->soff, &a, 8) && a) { uint32_t z = 0; r.what = VKA_R_BUF; r.addr = a; r.size = 0; if (sb_dsize() && rd(ctx, p + b->soff + 8, &z, 4)) r.dsize = z; }   // the size is not known: to the end of the chunk
                 break; }
             case DMSH_VK_KIND_TEX: case DMSH_VK_KIND_TEX_UBO: case DMSH_VK_KIND_TEX_C2A: {
                 int tid = b->kind == DMSH_VK_KIND_TEX_UBO ? (noslot ? 0 : ubo_tex_id(s, tex_ubo_handle(s, st, b, rd, ctx)))
@@ -118,7 +121,7 @@ int vka_walk(const vka_bstate *s, int st, const dmsh_vk_entry *e, const dmsh_vk_
             default: return refuse(why, whyn, "binding %u: kind %u", b->binding, b->kind);
             }
             if (r.what == VKA_R_BUF && r.desc == 7 /* VK_DESCRIPTOR_TYPE_STORAGE_BUFFER */) {
-                if (ssbo_align) { uint64_t d = r.addr & (ssbo_align - 1); r.addr -= d; if (r.size) r.size += d; }   // the shader adds the difference back
+                if (ssbo_align) { uint64_t d = r.addr & (ssbo_align - 1); r.addr -= d; if (r.size) r.size += d; if (r.dsize) r.dsize += d; }   // the shader adds the difference back
                 else if (dev_align && (r.addr & (dev_align - 1)))
                     return refuse(why, whyn, "storage buffer (binding %u, slot %d) at %#llx is not %llu-byte aligned (a library built before ssbo_align)", b->binding, reg, (unsigned long long)r.addr, (unsigned long long)dev_align);
             }

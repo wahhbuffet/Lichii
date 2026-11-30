@@ -1051,10 +1051,17 @@ static void busy_wait(gval *g) {
 // A draw into targets that were not all drawn in the 3 frames before (vka_draw.c drawn_again: a pass the game may draw once) is never skipped: its pipeline is made on the
 // frame path, a queued build of it taken back, one in progress waited for (vka_gfx_pipeline's wait; that backdrop)
 enum { MK_FRAME, MK_PREWARM, MK_ASYNC };
-static int async_threads(void) { return vka_async_pipelines() ? 4 : 0; }
+// DM_VK_ASYNC_THREADS sets the count (default 4, at least 4, at most NBUILD - 8: the build slots)
+static int async_threads(void) {
+    static int n;
+    if (!vka_async_pipelines()) return 0;
+    if (!n) { long v = VKA_ENV("DM_VK_ASYNC_THREADS", 4); n = v < 4 ? 4 : v > NBUILD - 8 ? NBUILD - 8 : (int)v; }
+    return n;
+}
 typedef struct async_job { struct async_job *next; gval *g; gkey_full fk; size_t len; vka_layout lay; uint64_t queued; } async_job;
 static async_job *g_as_head, **g_as_tail = &g_as_head; static pthread_mutex_t g_as_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_as_cv = PTHREAD_COND_INITIALIZER;
 static void async_queue(gval *g, const gkey_full *fk, size_t len, const vka_layout *lay);
+static int pso_wait_ms(void);
 // The cache's pipeline at once (a fraction of a millisecond), or VK_NULL_HANDLE: the driver would have to compile (frame path; its time is the frame's)
 static VkPipeline cache_probe(pstate *P) {
     VkPipeline p = VK_NULL_HANDLE;
@@ -1075,7 +1082,7 @@ static int gfx_make(gval *g, const gkey_full *fk, size_t len, vka_shader *const 
     uint64_t t_make = now_ns();
     pc_open();
     VkPipeline p = VK_NULL_HANDLE; int linked = 0;
-    const int async = mode == MK_FRAME && !wait && async_threads() > 0;
+    const int async = mode == MK_FRAME && (!wait || pso_wait_ms() >= 0) && async_threads() > 0;   // (with a bounded wait, a draw that waits is built off the frame path too)
     pstate *P = malloc(sizeof *P);
     if (P && pstate_fill(P, sh, lay, k)) {   // (else logged by vka_shader_module)
         const int gpl = gpl_on() && !P->mesh && !P->vrs && !k->excl;   // (a mesh pipeline is made whole: the libraries here are cut for vertex input pipelines; Lichii: so are those with a shading rate attachment or an exclusive scissor)
@@ -1143,9 +1150,33 @@ static void async_queue(gval *g, const gkey_full *fk, size_t len, const vka_layo
     vka_pipeline_notify(0);
     pthread_mutex_lock(&g_as_mu); *g_as_tail = j; g_as_tail = &j->next; pthread_cond_signal(&g_as_cv); pthread_mutex_unlock(&g_as_mu);
 }
+// DM_VK_PSO_WAIT_MS (unset or negative: off, as before): how long a draw that is not to be skipped waits for its pipeline. Off, such a draw (into targets not drawn in
+// the 3 frames before) makes its pipeline on the frame path or waits for the build in progress, however long. On, its build goes to the asynchronous threads (a queued
+// one first in line) and the draw waits at most this long, then is skipped until the pipeline is there, as other draws are (a pass drawn once may then be lost)
+static int pso_wait_ms(void) { static int ms = -2; if (ms == -2) ms = VKA_ENV("DM_VK_PSO_WAIT_MS", -1); return ms; }
+static void bounded_wait(gval *g, int ms) {   // caller holds no lock
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += (long)ms * 1000000L; ts.tv_sec += ts.tv_nsec / 1000000000L; ts.tv_nsec %= 1000000000L;
+    const uint64_t t0 = now_ns();
+    pthread_mutex_lock(&g_mu);
+    while (g->busy) if (pthread_cond_timedwait(&g_busy_cv, &g_mu, &ts)) break;
+    pthread_mutex_unlock(&g_mu);
+    atomic_fetch_add(&g_pw_wait_ns, now_ns() - t0);
+}
 // The frame path needs g (busy) for a draw it does not skip: a build still queued is made here, one in progress (or a prewarm thread's) waited for
+// (DM_VK_PSO_WAIT_MS on: a queued one is moved to the front of the queue and either is waited for at most that long)
 static void async_claim(gval *g) {
     atomic_fetch_add_explicit(&g_async_claimed, 1, memory_order_relaxed);
+    if (pso_wait_ms() >= 0) {
+        pthread_mutex_lock(&g_as_mu);
+        for (async_job **pp = &g_as_head; *pp; pp = &(*pp)->next) if ((*pp)->g == g) {
+            async_job *j = *pp; *pp = j->next; if (!*pp) g_as_tail = pp;
+            j->next = g_as_head; g_as_head = j; if (!j->next) g_as_tail = &j->next;
+            break; }
+        pthread_mutex_unlock(&g_as_mu);
+        bounded_wait(g, pso_wait_ms());
+        return;
+    }
     pthread_mutex_lock(&g_as_mu);
     async_job *j = NULL;
     for (async_job **pp = &g_as_head; *pp; pp = &(*pp)->next) if ((*pp)->g == g) { j = *pp; *pp = j->next; if (!*pp) g_as_tail = pp; break; }
@@ -1171,6 +1202,7 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
     g = calloc(1, sizeof *g); g->busy = 1; g->pw = (uint8_t)(prewarm != 0); g->tid = prewarm ? gettid() : 0; km_put(&g_gfx, fk, h, g);
     pthread_mutex_unlock(&g_mu);
     gfx_make(g, fk, len, sh, lay, k, prewarm ? MK_PREWARM : MK_FRAME, wait);
+    if (!prewarm && wait && pso_wait_ms() >= 0 && __atomic_load_n(&g->busy, __ATOMIC_ACQUIRE)) bounded_wait(g, pso_wait_ms());   // (queued by gfx_make: see async_claim)
     *made = 1;
     return g;
 }
@@ -1203,7 +1235,12 @@ VkPipeline vka_gfx_pipeline(vka_shader *const sh[VKA_NSTAGE], const vka_layout *
 static VkResult cs_create(vka_shader *cs, const vka_layout *lay, const char *what, VkPipeline *p) {
     int spill = 0;   // shared memory in the spill buffer (vka_draw.c spill_dispatch): dispatched in parts with a base workgroup
     for (unsigned i = 0; i < cs->e->bind_count; i++) if (cs->b[i].kind == DMSH_VK_KIND_SHARED_SPILL) spill = 1;
-    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .flags = spill ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0, .layout = lay->layout,
+    // DM_VK_CS_NOOPT_WORDS (default 0: off): a compute program over that many SPIR-V words is made without the driver's optimizer (huge ones take minutes to compile)
+    static long noopt = -1; if (noopt < 0) noopt = VKA_ENV("DM_VK_CS_NOOPT_WORDS", 0);
+    const dmsh_vk_module *bm = noopt > 0 ? vka_shlib_module(cs->lib, cs->e, DMSH_VK_MOD_BASE) : NULL;
+    const int slow = bm && bm->size / 4 > (uint32_t)noopt;
+    if (slow) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 32) VLOG("compute pipeline %016llx: %u SPIR-V words, made without the driver's optimizer (DM_VK_CS_NOOPT_WORDS)", (unsigned long long)cs->key, bm->size / 4); }
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .flags = (spill ? VK_PIPELINE_CREATE_DISPATCH_BASE_BIT : 0) | (slow ? VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT : 0), .layout = lay->layout,
         .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs->mods[DMSH_VK_MOD_BASE], .pName = "main"}};
     int bs = build_begin(what, cs->key, 0);
     VkResult r = vk.vkCreateComputePipelines(V.dev, g_pc, 1, &ci, NULL, p);

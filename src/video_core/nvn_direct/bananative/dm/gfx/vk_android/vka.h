@@ -196,6 +196,7 @@ void vka_after(uint64_t fence, void (*fn)(void *), void *arg);   // deferred des
 // Host-visible scratch memory for one submission (uploads, deswizzled texels, readbacks); valid until the submission's fence
 typedef struct { VkBuffer buf; uint8_t *ptr; VkDeviceSize off; } vka_span;
 int vka_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out);
+int vka_bar_scratch(VkDeviceSize n, VkDeviceSize align, vka_span *out);   // vka_scratch in DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT memory; 0 = none (opt-in experiment)
 void vka_scratch_retire(uint64_t fence);            // everything handed out since the last call belongs to fence
 // Upload batches (vka_dev.c): a new image's first content recorded into a command buffer of its own, whose staging retires on its own completion. Replay thread only.
 // vka_up_begin: the open batch (begun when none; NULL = none, record into the submission), and vka_scratch on this thread takes the batch's staging until vka_up_end.
@@ -289,6 +290,7 @@ typedef struct vka_img {
     VkImage img; vka_imem m; vka_fmt f; VkImageUsageFlags usage; VkImageAspectFlags aspect;
     uint32_t w, h, depth, layers, levels, samples; uint64_t bytes;
     int refs, inited, gpu_owned, cpu_dirty;
+    int discarded;           // DM_VK_DISCARD: the game discarded its contents (OP_DISCARD); the next pass that attaches it loads DONT_CARE. Any other use clears it (vka_tex_get, vka_tex_acquire/ref, vka_img_written_at)
     int no_storage;          // remaking it with storage use was refused (img_storage_upgrade): not tried again
     int holds;               // references taken from outside the recording thread (vka_tex_acquire / vka_tex_ref: the present, frame generation, capture), which read img unlocked: the image is not remade while held (img_storage_upgrade)
     // Content from guest storage (vka_tex.c storage_mode): track = re-uploaded when the CPU writes its pages (write-protected after each upload, nvn_dirty.c),
@@ -329,6 +331,7 @@ typedef struct vka_img {
 static inline int vka_img_lv(const vka_img *im, uint32_t *lv) { if (*lv < im->base) return 0; *lv -= im->base; return *lv < im->levels; }
 // The layers a render target view of level lv can name: a 3D texture's slices at that level (drawn into through 2D / 2D-array views, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT), else the array layers
 static inline uint32_t vka_img_slices(const vka_img *im, uint32_t lv) { return im->d.target == NVN_TEXTURE_TARGET_3D ? (im->depth >> lv ? im->depth >> lv : 1) : im->layers; }
+extern _Thread_local int vka_disc_hold;   // set by the replay around the vka_tex_get calls that must keep im->discarded (rp_begin, OP_DISCARD)
 vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb);   // the texture's image, made (and filled from guest memory, or cleared) on first use in cb; NULL = no image
 // Lichii: the render scale, Lichii's resolution setting (nvn_direct_device scale_up / scale_shift): render targets (GPU content, 2D, attachable,
 // see vka_tex.c img_create_) are made scale_up / 2^scale_shift times their size; passes over them, their viewports, scissors, clears and copies follow, and recompiled
@@ -366,6 +369,8 @@ VkDescriptorSetLayout vka_bindless_layout(void);
 void vka_barrier_at(VkCommandBuffer cb, const char *file, int line);   // a full memory barrier (the replay orders every transfer op after the previous one)
 void vka_barrier_pe_at(VkCommandBuffer cb, const char *file, int line);   // Lichii: a render pass end's barrier (narrowed with DM_VK_BAR_PASSEND, else the full one)
 #define vka_barrier_pe(cb) vka_barrier_pe_at(cb, __FILE_NAME__, __LINE__)
+void vka_barrier_from_at(VkCommandBuffer cb, VkPipelineStageFlags src, VkAccessFlags src_access, const char *file, int line);   // pr2369: src stage and writes only, dst all commands read|write
+#define vka_barrier_from(cb, src, acc) vka_barrier_from_at(cb, src, acc, __FILE_NAME__, __LINE__)
 #define vka_barrier(cb) vka_barrier_at(cb, __FILE_NAME__, __LINE__)   // the site names the step that ends there in DM_VK_GPUPROF's report (vka_gprof.c)
 // DM_VK_GPUPROF (vka_gprof.c): GPU timestamps between the steps of a profiled frame
 extern int vka_gp_active;
@@ -492,6 +497,7 @@ double vka_gpu_span_ms(uint64_t f);   // frame f's submissions from first part's
 // The NVN state a queue keeps between submissions, as nvn_mtl.m's S (state_reset gives NVN's defaults)
 typedef struct vka_dstate {   // (named: nvn_recompile.c declares it ahead)
     vka_bstate b;
+    uint64_t gen[VKA_NSTAGE];   // DM_VK_DRV_GEN: a stamp per stage, renewed by vka_state_op when an input of vka_drv_fill changes (vka_draw.c DGEN)
     const prog_t *bst[VKA_NSTAGE], *cprog;   // the program bound per graphics stage (NVN stage bits; [5] unused, [6] / [7] NVN2's task and mesh bits), the compute program
     blend_st blend[8]; color_st color; chmask_st chmask; ms_st ms; poly_st poly; ds_st ds;
     va_st attr[32]; int nattr; uint64_t vin_types; vs_st stream[16]; int nstream; NVNbufferRange vbuf[16];   // vin_types: DMSH_VK_TYPE_* by location
@@ -510,7 +516,8 @@ void vka_dstate_reset(vka_dstate *d);
 int vka_state_op(vka_dstate *d, uint32_t op, const void *a);   // 1 = a state record, taken
 // The render pass the draws of a submission go into: opened at a draw, closed by anything that is not a draw or state (vka_rp_end), and by a new SET_RT
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot);    // the slot's per-draw descriptor sets are free again (its last fence is done)
-void vka_rp_end(void);
+void vka_rp_end_at(const char *file, int line);   // Lichii: the call site is counted (vka_draw.c vka_rp_why_stats)
+#define vka_rp_end() vka_rp_end_at(__FILE__, __LINE__)
 int vka_rp_split_ok(const p_set_rt *rt, int has_rt);
 void vka_draw_cb_switch(VkCommandBuffer cb);
 void vka_dyn_invalidate(void);                       // the draws' dynamic state is set again in full at the next draw (another pipeline was bound)

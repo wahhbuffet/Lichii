@@ -377,6 +377,10 @@ int nvn_direct_present_frame(uint64_t id, nvn_direct_frame* frame);
 /// acquire of that image waits until the tick is done.
 void nvn_direct_present_composited(uint64_t id, uint64_t tick);
 
+/// The replay's GPU busy time a game frame (ms), averaged over the last completed frames
+/// (vka_exec.c, from the per-part timestamps); -1 = none measured yet. For the performance overlay.
+double nvn_direct_gpu_busy_ms(void);
+
 /// Whether an implemented slot's call would wait for the replay's GPU now:
 /// nvnSyncWait on a fenced sync the GPU has not reached, nvnQueueFinish on a queue whose last
 /// submission it has not, a window acquire whose image Lichii's composite still reads. Lichii

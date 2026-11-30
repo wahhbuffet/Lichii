@@ -57,3 +57,7 @@ Snapshot ReadSnapshot() {
 }
 
 } // namespace Common::DkbCpuTrace
+
+extern "C" void dkb_cpu_trace_register_nvn_replay(void) {
+    thread_local const Common::DkbCpuTrace::Registration registration{Common::DkbCpuTrace::Role::NvnReplay};
+}

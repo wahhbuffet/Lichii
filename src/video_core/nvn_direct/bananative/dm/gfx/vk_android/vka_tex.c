@@ -188,6 +188,13 @@ void vka_barrier_at(VkCommandBuffer cb, const char *file, int line) {
     if (vka_gp_active) vka_gp_mark(cb, file, line);
     if (vka_xprof) vka_t_bar += now_ns() - xt_;
 }
+void vka_barrier_from_at(VkCommandBuffer cb, VkPipelineStageFlags src, VkAccessFlags src_access, const char *file, int line) {   // pr2369 (callers carry the switch)
+    vka_n_bar++; bsite(file, line); const uint64_t xt_ = vka_xprof ? now_ns() : 0;
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = src_access, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+    vk.vkCmdPipelineBarrier(cb, src, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    if (vka_gp_active) vka_gp_mark(cb, file, line);
+    if (vka_xprof) vka_t_bar += now_ns() - xt_;
+}
 void vka_img_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to) {
     VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
         .oldLayout = from, .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = img,
@@ -1506,14 +1513,15 @@ int vka_tex_astc_copy(vka_img *s, vka_img *d, VkCommandBuffer cb) {
     pthread_mutex_unlock(&g_tmu); nvn_pool_use(0);
     return ok;
 }
+_Thread_local int vka_disc_hold;
 vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     if (!t || !t->serial || !vka_ok()) return NULL;
     pthread_mutex_lock(&g_tmu);
     smap_ent *e = map_get(t->serial);
-    if (e) { vka_img *im = e->im; if (im) im->used = g_tick; pthread_mutex_unlock(&g_tmu); return im; }
+    if (e) { vka_img *im = e->im; if (im) { im->used = g_tick; if (!vka_disc_hold) im->discarded = 0; } pthread_mutex_unlock(&g_tmu); return im; }
     pthread_mutex_unlock(&g_tmu);
     nvn_pool_use(1); pthread_mutex_lock(&g_tmu);   // (a new image reads its storage: taken before g_tmu, as write_tex does)
-    if ((e = map_get(t->serial))) { vka_img *im = e->im; if (im) im->used = g_tick; pthread_mutex_unlock(&g_tmu); nvn_pool_use(0); return im; }
+    if ((e = map_get(t->serial))) { vka_img *im = e->im; if (im) { im->used = g_tick; if (!vka_disc_hold) im->discarded = 0; } pthread_mutex_unlock(&g_tmu); nvn_pool_use(0); return im; }
     vka_fmt f; vka_img *im = NULL; int throttle = 0;
     if (vka_fmt_of(t->d.format, &f)) {
         astc_bc1(t, &f);
@@ -1549,7 +1557,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     return im;
 }
 vka_img *vka_tex_acquire(uint64_t serial) {
-    pthread_mutex_lock(&g_tmu); smap_ent *e = map_get(serial); vka_img *im = e ? e->im : NULL; if (im) { im->refs++; im->holds++; } pthread_mutex_unlock(&g_tmu); return im;
+    pthread_mutex_lock(&g_tmu); smap_ent *e = map_get(serial); vka_img *im = e ? e->im : NULL; if (im) { im->refs++; im->holds++; im->discarded = 0; } pthread_mutex_unlock(&g_tmu); return im;
 }
 // References to the live images (at most max), for the replayer's dumps; each dropped with vka_tex_drop. Returns how many were taken
 int vka_tex_live_refs(vka_img **out, int max) {
@@ -1566,7 +1574,7 @@ void vka_tex_drop(vka_img *im) {
     unref_locked(im);
     pthread_mutex_unlock(&g_tmu);
 }
-vka_img *vka_tex_ref(vka_img *im) { if (im) { pthread_mutex_lock(&g_tmu); im->refs++; im->holds++; pthread_mutex_unlock(&g_tmu); } return im; }
+vka_img *vka_tex_ref(vka_img *im) { if (im) { pthread_mutex_lock(&g_tmu); im->refs++; im->holds++; im->discarded = 0; pthread_mutex_unlock(&g_tmu); } return im; }
 int vka_img_lists(vka_img *im, VkFormat v) { pthread_mutex_lock(&g_tmu); int r = img_lists(im, v); pthread_mutex_unlock(&g_tmu); return r; }
 
 // A view of im in fmt, outside its format list (img_create), is not made: the pair is learned for the images made from now on (Learned view formats). Caller holds g_tmu
@@ -1865,6 +1873,7 @@ static vka_img **g_wb; static int g_nwb, g_wbcap;
 void vka_img_written_at(vka_img *im, const char *file, int line) {
     if (!im) return;
     pthread_mutex_lock(&g_tmu);
+    im->discarded = 0;   // (rp_begin takes the flag before it writes)
     // A zero-shared image must have memory of its own before any write (vka_tex_own at the write's site): this one did not, so every image sharing its memory sees the write
     if (im->m.z) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("zero-shared image serial %llu %ux%u format %#x written at %s:%d without memory of its own (a write path without vka_tex_own): the images that share its memory see the write",
                                                                             (unsigned long long)im->serial, im->w, im->h, im->d.format, file, line); }

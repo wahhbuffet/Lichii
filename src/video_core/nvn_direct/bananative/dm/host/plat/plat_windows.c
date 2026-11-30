@@ -223,7 +223,13 @@ int getpriority(int which, int who) {
 
 // ---- Memory ----
 // 0 = every byte copied; an inaccessible page fails the read (ERROR_PARTIAL_COPY) instead of faulting
+uint64_t nvn_direct_guest_of(uint64_t host);
 int plat_mem_read(uint64_t addr, void *out, size_t len) {
+    // Guest memory (the fastmem arena) through its backing memory, page by page: no system call. DM_VK_FASTREAD=0 keeps ReadProcessMemory (read once: hot path)
+    static int fast = -1;
+    if (fast < 0) { const char *e = getenv("DM_VK_FASTREAD"); fast = !(e && e[0] == '0'); }
+    if (fast && len && nvn_direct_guest_of(addr) != addr && nvn_direct_guest_of(addr + len - 1) != addr + len - 1)
+        return dm_guest_read_mapped(out, (uintptr_t)addr, len) ? -1 : 0;   // (a page the guest has not mapped fails the read; the buffer then holds zeros there)
     SIZE_T got = 0;
     return ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)addr, out, len, &got) && got == len ? 0 : -1;
 }

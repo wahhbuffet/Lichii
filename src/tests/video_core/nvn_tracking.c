@@ -81,6 +81,8 @@ static void test_nested(void) {
     nvn_dirty_range log[2];
     CHECK(nvn_dirty_take(log, 2) == 1);
     CHECK(log[0].lo == (uintptr_t)shared && log[0].hi == (uintptr_t)shared + PAGE);
+    CHECK(nvn_dirty_take_mirror(log, 2) == 1 && log[0].lo == (uintptr_t)shared && log[0].hi == (uintptr_t)shared + PAGE);   // the second taker's log: not drained by the first
+    CHECK(nvn_dirty_take_mirror(log, 2) == 0);
     nvn_dirty_add_range(&short_alias, shared + PAGE, 1);
     const uint64_t before_tail = nvn_dirty_now();
     dm_guest_write_prepare(arena + 4 * PAGE + 4, 1);

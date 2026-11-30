@@ -315,27 +315,31 @@ void nvn_dirty_protect(const void* addr, size_t len) {
 // images over them instead of checking every live image. Past WLOG_N ranges the log is lost and
 // the taker checks them all (under g_mu).
 enum { WLOG_N = 4096 };
-static nvn_dirty_range g_wlog[WLOG_N];
-static int g_nwlog, g_wlog_lost;
-static void wlog_add(uintptr_t lo, uintptr_t hi) {
-    nvn_dirty_range* last = g_nwlog ? &g_wlog[g_nwlog - 1] : NULL;
+// Lichii: two logs, each with its own taker: [0] the replay's images (nvn_dirty_take), [1] the storage-buffer mirror (nvn_dirty_take_mirror, vka_draw.c DM_VK_SB_MIRROR)
+typedef struct { nvn_dirty_range r[WLOG_N]; int n, lost; } wlog_t;
+static wlog_t g_wl[2];
+static void wlog_put(wlog_t* w, uintptr_t lo, uintptr_t hi) {
+    nvn_dirty_range* last = w->n ? &w->r[w->n - 1] : NULL;
     if (last && lo <= last->hi && hi >= last->lo) {
         if (lo < last->lo) last->lo = lo;
         if (hi > last->hi) last->hi = hi;
         return;
     }
-    if (g_nwlog == WLOG_N) { g_wlog_lost = 1; return; }
-    g_wlog[g_nwlog++] = (nvn_dirty_range){lo, hi};
+    if (w->n == WLOG_N) { w->lost = 1; return; }
+    w->r[w->n++] = (nvn_dirty_range){lo, hi};
 }
-int nvn_dirty_take(nvn_dirty_range* out, int max) {
+static void wlog_add(uintptr_t lo, uintptr_t hi) { wlog_put(&g_wl[0], lo, hi); wlog_put(&g_wl[1], lo, hi); }
+static int wlog_take(wlog_t* w, nvn_dirty_range* out, int max) {
     pthread_mutex_lock(&g_mu);
-    const int n = g_wlog_lost || g_nwlog > max ? -1 : g_nwlog;
-    if (n > 0) memcpy(out, g_wlog, (size_t)n * sizeof *out);
-    g_nwlog = 0;
-    g_wlog_lost = 0;
+    const int n = w->lost || w->n > max ? -1 : w->n;
+    if (n > 0) memcpy(out, w->r, (size_t)n * sizeof *out);
+    w->n = 0;
+    w->lost = 0;
     pthread_mutex_unlock(&g_mu);
     return n;
 }
+int nvn_dirty_take(nvn_dirty_range* out, int max) { return wlog_take(&g_wl[0], out, max); }
+int nvn_dirty_take_mirror(nvn_dirty_range* out, int max) { return wlog_take(&g_wl[1], out, max); }
 
 // A CPU write gives every span covering a touched page the same generation, then disarms the page.
 static void written(uintptr_t a, size_t len) {

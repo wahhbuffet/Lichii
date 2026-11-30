@@ -49,6 +49,7 @@ typedef struct {
     int16_t bank;                      // VKA_R_DRV
     int32_t tid, sid;
     uint64_t addr, size;
+    uint64_t dsize;                    // Lichii: a storage buffer's size from its descriptor (the u32 after the address, as Eden's buffer cache reads it); 0 = unknown. Used by DM_VK_SB_VC and DM_VK_SB_MIRROR_BOUND only
 } vka_res;
 
 // Reads guest memory for handles kept in uniform buffers (TEX_UBO, SAMP_UBO, SBUF_UBO): 1 = read, 0 = not readable (the value reads as 0)

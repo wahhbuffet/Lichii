@@ -69,8 +69,12 @@ static int draws_on(void) {
 }
 
 // ---------- State ----------
+// DM_VK_DRV_GEN: a process-wide counter, so a stamp is never reused (not after a reset, not by another queue's state: the driver-segment memo g_dm is shared)
+static uint64_t g_dgen;
+#define DGEN(st) (d->gen[st] = ++g_dgen)
+#define DGEN_ALL() do { for (int st_ = 0; st_ < VKA_NSTAGE; st_++) DGEN(st_); } while (0)
 void vka_dstate_reset(vka_dstate *d) {   // NVN's defaults (nvn_mtl.m state_reset)
-    memset(d, 0, sizeof *d); d->inited = 1;
+    memset(d, 0, sizeof *d); d->inited = 1; DGEN_ALL();
     for (int i = 0; i < 8; i++) d->blend[i] = (blend_st){i, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
     d->color = (color_st){0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; d->chmask.mask = 0xffffffffu;
     d->poly = (poly_st){NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0};
@@ -83,6 +87,7 @@ static int cpu_read(uint64_t addr, void *out, size_t n);
 // Lichii: a deferred bind (Bind*Deferred) as the memory at its source holds it now, applied as the bind it names (hle_nvn.c bind_handles' pool bases)
 static void bind_deferred(vka_dstate *d, const p_bind_defer *b) {
     if (b->stage < 0 || b->stage >= VKA_NSTAGE || b->n <= 0 || b->n > 32) return;
+    if (b->kind != DEFER_UBO) DGEN(b->stage);   // (before the read: a partly applied bind is a changed one)
     uint64_t w[64]; const int buf = b->kind == DEFER_UBO || b->kind == DEFER_SSBO;
     if (!cpu_read(b->src, w, (buf ? 16 : 8) * (size_t)b->n)) { VRED_ONCE("deferred bind at %#llx is not readable: not bound", (unsigned long long)b->src); return; }
     for (int i = 0; i < b->n; i++) {
@@ -100,7 +105,7 @@ int nvn_dpool_base(const void *pool, int tex);   // hle_nvn.c: where a descripto
 int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     if (!d->inited) vka_dstate_reset(d);
     switch (op) {
-    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: { int tex = op == OP_SET_TEX_POOL, b = nvn_dpool_base(((const p_set_pool *)a)->pool, tex); if (tex) d->b.tex_base = b; else d->b.samp_base = b; break; }
+    case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: { int tex = op == OP_SET_TEX_POOL, b = nvn_dpool_base(((const p_set_pool *)a)->pool, tex); if (tex) d->b.tex_base = b; else d->b.samp_base = b; DGEN_ALL(); break; }
     case OP_BIND_PROGRAM: { const p_bind_program *b = a;
         if (b->stages & 0x20) d->cprog = b->prog;
         for (int st = 0; st < VKA_NSTAGE; st++) if (st != 5 && (b->stages >> st & 1)) d->bst[st] = b->prog;   // NVN binds per stage (nvn_mtl.m bind_stages); 6 / 7: NVN2's task and mesh
@@ -134,7 +139,7 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     case OP_BIND_VSTREAM: { const p_bind_vstream *b = a; if (b->first >= 0 && b->first + b->n <= 16) { memcpy(&d->stream[b->first], b->st, 8 * (size_t)b->n); if (b->first + b->n > d->nstream) d->nstream = b->first + b->n; } break; }
     case OP_BIND_VBUF: case OP_BIND_VBUF1: { p_bind_vbuf tmp; const p_bind_vbuf *b = vbuf_rec(op, a, &tmp); if (b->first >= 0 && b->first + b->n <= 16) memcpy(&d->vbuf[b->first], b->r, sizeof *b->r * (size_t)b->n); break; }
     case OP_BIND_UBO: case OP_BIND_UBO_SMALL: { p_bind_buf tmp; const p_bind_buf *b = bind_buf_rec(op, a, &tmp); if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->index >= 0 && b->index < 16) d->b.ubo[b->stage][b->index] = (vka_range){b->addr, b->size}; break; }
-    case OP_BIND_SSBO: { const p_bind_buf *b = a; if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->index >= 0 && b->index < 16) d->b.ssbo[b->stage][b->index] = (vka_range){b->addr, b->size}; break; }
+    case OP_BIND_SSBO: { const p_bind_buf *b = a; if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->index >= 0 && b->index < 16) d->b.ssbo[b->stage][b->index] = (vka_range){b->addr, b->size}, DGEN(b->stage); break; }
     case OP_BIND_TEX: case OP_BIND_TEX1: { p_bind_handles t1; const p_bind_handles *b = bind_rec(op, a, &t1);
         if (b->n < 0 || b->n > 32) { VRED_ONCE("texture bind record with count %d: overwritten after recording", b->n); break; }
         uint64_t h[32]; memcpy(h, b->h, 8 * (size_t)b->n);
@@ -144,10 +149,10 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
             else if (!plat_mem_read(b->src, w, 4 * (size_t)b->n)) for (int k = 0; k < b->n; k++) h[k] = w[k];   // one read for the run (they are in the game's heap; profile p2: 3.4 % in process_vm_readv)
             else for (int k = 0; k < b->n; k++) if (!plat_mem_read(b->src + 4u * k, &w[k], 4)) h[k] = w[k];   // a run across an unreadable page: word by word
         }
-        if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->first >= 0 && b->first + b->n <= VKA_NTEX) memcpy(&d->b.tex[b->stage][b->first], h, 8 * (size_t)b->n);
+        if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->first >= 0 && b->first + b->n <= VKA_NTEX) { memcpy(&d->b.tex[b->stage][b->first], h, 8 * (size_t)b->n); DGEN(b->stage); }
         break; }
-    case OP_BIND_SAMP: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->first >= 0 && b->n >= 0 && b->first + b->n <= 128) memcpy(&d->b.samp[b->stage][b->first], b->h, 8 * (size_t)b->n); break; }
-    case OP_BIND_IMG: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->first >= 0 && b->n >= 0 && b->first + b->n <= 32) memcpy(&d->b.img[b->stage][b->first], b->h, 8 * (size_t)b->n); break; }
+    case OP_BIND_SAMP: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->first >= 0 && b->n >= 0 && b->first + b->n <= 128) { memcpy(&d->b.samp[b->stage][b->first], b->h, 8 * (size_t)b->n); DGEN(b->stage); } break; }
+    case OP_BIND_IMG: { const p_bind_handles *b = a; if (b->stage >= 0 && b->stage < VKA_NSTAGE && b->first >= 0 && b->n >= 0 && b->first + b->n <= 32) { memcpy(&d->b.img[b->stage][b->first], b->h, 8 * (size_t)b->n); DGEN(b->stage); } break; }
     case OP_STENCIL: { const p_stencil *b = a;
         for (int f = 0; f < 2; f++) if (b->face & (1 << f)) { if (b->which == 0) d->st_vmask[f] = (uint32_t)b->value_mask; else if (b->which == 1) d->st_wmask[f] = (uint32_t)b->mask; else d->st_ref[f] = (uint32_t)b->ref; }
         break; }
@@ -159,7 +164,7 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
     case OP_VP_SWIZZLE: { const p_vp_swizzle *b = a; if (b->first >= 0 && b->first + b->n <= 16) memcpy(d->vp_sw[b->first], b->sw, 4 * (size_t)b->n); break; }
     case OP_BLEND_COLOR: memcpy(d->blend_color, ((const p_blend_color *)a)->rgba, 16); break;
     case OP_ALPHA_REF: d->alpha_ref = ((const p_alpha_ref *)a)->ref; break;
-    case OP_PUSH_CONST: { const p_push_const *b = a; if ((uint32_t)b->offset + b->size <= DMSH_PUSH_SIZE) memcpy(d->b.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); break; }
+    case OP_PUSH_CONST: { const p_push_const *b = a; if ((uint32_t)b->offset + b->size <= DMSH_PUSH_SIZE) { memcpy(d->b.push[b->compute ? 1 : 0] + b->offset, b->data, b->size); if (!b->compute) DGEN_ALL(); } break; }
     case OP_TF_BIND: break;
     case OP_TF_STATE: { const p_tf_state *b = a; d->tf_on = b->what == 0 || b->what == 3; break; }
     case OP_PRIM_RESTART: d->restart = *(const p_prim_restart *)a; break;
@@ -188,6 +193,7 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a) {
         break; }
     case OP_BIND_DEFER: bind_deferred(d, a); break;
     case OP_PUSH_DEFER: { const p_push_defer *b = a;
+        if (!b->compute) DGEN_ALL();   // (before the read, as bind_deferred)
         if ((uint32_t)b->offset + b->size <= DMSH_PUSH_SIZE && !cpu_read(b->src, d->b.push[b->compute ? 1 : 0] + b->offset, b->size)) VRED_ONCE("deferred push constants at %#llx are not readable: not pushed", (unsigned long long)b->src);
         break; }
     default: return 0;
@@ -211,6 +217,7 @@ void vka_dyn_invalidate(void);
 static void drv_memo_reset(void);
 static void fsc_reset(void);
 static struct { VkDescriptorSetLayout l; VkDescriptorSet s[16]; int n, next; } g_sb[16];   // Lichii: set_alloc's batches (DM_VK_REC_SETBATCH)
+static void mir_sync(VkCommandBuffer cb);   // DM_VK_SB_MIRROR (before ssbo_desc)
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_cb = cb; g_slot = slot % NSLOT; vka_dyn_invalidate();
     { void vka_mem_rec_thread(void); vka_mem_rec_thread(); }   // the address lookups' cache outside TLS for the recording thread (vka_mem.c)
@@ -221,6 +228,7 @@ void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
         int keep = VKA_ENV("DM_VK_DPOOL_KEEP", 4);
         if (keep > 0 && g_ndp[g_slot] > keep && !vka_hung()) { for (int i = keep; i < g_ndp[g_slot]; i++) { vk.vkDestroyDescriptorPool(V.dev, g_dp[g_slot][i], NULL); g_dp[g_slot][i] = VK_NULL_HANDLE; } g_ndp[g_slot] = keep; }
     }
+    if (VKA_ENV("DM_VK_SB_MIRROR", 1)) mir_sync(cb);   // Lichii: the storage-buffer mirrors' copies, before the submission's draws
     g_cur_dp[g_slot] = 0; memset(g_sb, 0, sizeof g_sb);   // (Lichii: the batches' sets went with the pools' reset)
     fsc_reset();   // (Lichii: its sets were the slot's)
     vka_pso_save(0);
@@ -308,9 +316,26 @@ static int rt_same(const p_set_rt *a, int ha, const p_set_rt *b, int hb) {
 // Game barriers (OP_BARRIER) that came with a pass open: taken inside it (DM_VK_BAR_KEEP), ended it at once, ended it later at a draw that needed it (bar_hazard)
 static uint64_t g_bar_in, g_bar_kept, g_bar_late;
 extern int vka_xprof; uint64_t now_ns(void); uint64_t vka_t_rpend, vka_t_rp_begin;   // Lichii: DM_VK_PROF (vka_exec.c xp_stats): ns in a pass end (its barrier too) and in rp_begin when it opens a pass
-void vka_rp_end(void) {
+// Lichii: why passes end: vka.h turns each vka_rp_end() into a vka_rp_end_at with its file and line, and a call that finds a pass open counts into that site's bucket (32 sites at most);
+// the top buckets are in the replay statistics line
+static struct { const char *f; int l; uint64_t n, n0; } g_rpw[32];
+void vka_rp_why_stats(char *b, size_t n, double frames) {
+    int o[32], k = 0, top = 0; size_t w = 0; b[0] = 0;
+    for (int i = 0; i < 32 && g_rpw[i].f; i++) o[k++] = i;
+    for (int i = 1; i < k; i++) { int x = o[i], j = i; while (j && g_rpw[o[j - 1]].n - g_rpw[o[j - 1]].n0 < g_rpw[x].n - g_rpw[x].n0) { o[j] = o[j - 1]; j--; } o[j] = x; }
+    for (int i = 0; i < k && top < 6 && frames > 0; i++) {
+        const uint64_t d = g_rpw[o[i]].n - g_rpw[o[i]].n0; if (!d) break;
+        const char *f = g_rpw[o[i]].f, *s; for (s = f; *s; s++) if (*s == '/' || *s == '\\') f = s + 1;
+        w += (size_t)snprintf(b + w, n - w, "%s%s:%d %.1f", top++ ? ", " : "render pass ends per frame by call site: ", f, g_rpw[o[i]].l, d / frames);
+        if (w >= n) break;
+    }
+    for (int i = 0; i < k; i++) g_rpw[i].n0 = g_rpw[i].n;
+}
+void vka_rp_end_at(const char *file, int line) {
     if (PC.n) pc_flush();
     if (!R.on) return;
+    for (int i = 0; i < 32; i++) { if (!g_rpw[i].f) { g_rpw[i].f = file; g_rpw[i].l = line; }
+                                   if (g_rpw[i].f == file && g_rpw[i].l == line) { g_rpw[i].n++; break; } }
     const uint64_t xe_ = vka_xprof ? now_ns() : 0;
     { extern void vka_occl_pass_end(void); vka_occl_pass_end(); }   // Lichii: DM_VK_OCCL: an occlusion query ends inside its pass (vka_exec.c)
     vk.vkCmdEndRendering(g_cb);
@@ -456,7 +481,8 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const vka_dstate *d) {
         ca[i] = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
         R.cf[i] = VK_FORMAT_UNDEFINED;
         const tex_t *t = rt->color[i]; if (!t) continue;
-        vka_img *im = vka_tex_get(t, g_cb); vka_fmt f;
+        vka_disc_hold = 1; vka_img *im = vka_tex_get(t, g_cb); vka_disc_hold = 0; vka_fmt f;
+        const int dc = im && im->discarded; if (dc) im->discarded = 0;   // (DM_VK_DISCARD: taken here, used or not)
         if (!im || !vka_fmt_of(rt->has_cview[i] && rt->cview[i].set_format ? rt->cview[i].format : t->d.format, &f)) continue;
         if (!(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || f.kind >= 3) { VRED_ONCE("colour target %d (format %#x) cannot be a Vulkan colour attachment: not drawn into", i, t->d.format); continue; }
         if (im->depth > 1 && !(im->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) continue;   // its slices are drawn into through 2D-array views (img_create)
@@ -466,6 +492,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const vka_dstate *d) {
         vka_tex_own(im, g_cb);   // (a zero-shared image gets memory of its own before it is drawn into: no pass is open here)
         VkImageView v = vka_view(im, f.view, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, l0, nl, NULL);
         if (!v) continue;
+        if (dc) ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;   // (a whole-attachment clear below still wins)
         ca[i].imageView = v; R.cf[i] = f.view; R.ckind[i] = f.kind; samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv;
         R.cim[R.nci] = im; R.clv[R.nci] = lv; R.cl0[R.nci++] = l0; R.scaled |= im->scaled;
         uint32_t lw = im->w >> lv ? im->w >> lv : 1, lh = im->h >> lv ? im->h >> lv : 1;
@@ -477,13 +504,14 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const vka_dstate *d) {
     R.ncolor = (uint32_t)n;
     VkRenderingAttachmentInfo *dp = NULL, *sp = NULL;
     if (has_rt && rt->depth) {
-        vka_img *im = vka_tex_get(rt->depth, g_cb);
+        vka_disc_hold = 1; vka_img *im = vka_tex_get(rt->depth, g_cb); vka_disc_hold = 0;
+        const int dc = im && im->discarded; if (dc) im->discarded = 0;
         if (im && im->f.kind >= 3 && (im->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) && (!samples || im->samples == samples)) {
             uint32_t lv, l0, nl; rt_range(im, &rt->dview, rt->has_dview, &lv, &l0, &nl);
             if (lv < im->levels && nl) vka_tex_own(im, g_cb);
             VkImageView v = lv < im->levels && nl ? vka_view(im, im->f.vk, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, im->aspect, lv, 1, l0, nl, NULL) : VK_NULL_HANDLE;
             if (v) {
-                da = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+                da = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = dc ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
                 if (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) { dp = &da; R.df = im->f.vk; }
                 if (im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) { sp = &da; R.sf = im->f.vk; }
                 samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv; R.scaled |= im->scaled;
@@ -857,6 +885,8 @@ static void vgw_mark(VkBuffer b, VkDeviceSize off, uint64_t n, uint64_t f) {
         vgw_set(&g_vgw[s].gen, &g_vgw[s].fence, f);
     }
 }
+static void mir_gw(VkBuffer b, VkDeviceSize o, uint64_t n, uint64_t f);   // DM_VK_SB_MIRROR (below, before ssbo_desc)
+static uint64_t g_mir_inval;   // DM_VK_SB_MIRROR: GPU writes nobody followed (vka_vc_invalidate), up to this fence: taken at the next submission's start
 static void vgw_range(uint64_t addr, uint64_t n, uint64_t f) {   // [addr, addr + n) written by the GPU at fence f, in buffer terms
     if (!n) return;   // (followed from the start, cache made or not: a range copied later may lie under a write still in flight)
     static uint64_t la, ln, lsub;   // the same pending write again in this submission (a storage buffer bound draw after draw): nothing new
@@ -865,8 +895,8 @@ static void vgw_range(uint64_t addr, uint64_t n, uint64_t f) {   // [addr, addr 
     g_vgw_changed = 0;
     while (n) {
         VkBuffer b; VkDeviceSize o; uint64_t k = vka_addr_run(addr, n, &b, &o);
-        if (!k) { vgw_all(f); break; }   // (not placed: every range, to be safe)
-        vgw_mark(b, o, k, f); addr += k; n -= k;
+        if (!k) { vgw_all(f); mir_gw(VK_NULL_HANDLE, 0, 0, f); break; }   // (not placed: every range, to be safe)
+        mir_gw(b, o, k, f); vgw_mark(b, o, k, f); addr += k; n -= k;
     }
     if (g_vgw_changed) g_vc_gwgen++;
 }
@@ -882,7 +912,7 @@ void vka_vc_gpu_done(uint64_t addr, uint64_t n, uint64_t fence) {   // vka_tex.c
     if (g_nvgw_done == (int)(sizeof g_vgw_done / sizeof *g_vgw_done)) { g_vgw_done_lost = 1; return; }
     g_vgw_done[g_nvgw_done].a = addr; g_vgw_done[g_nvgw_done].n = n; g_vgw_done[g_nvgw_done].fence = fence; g_nvgw_done++;
 }
-void vka_vc_invalidate(void) { g_vc_ep++; }   // GPU writes the host could not follow (a raw global memory log full or missing): every copy is made again
+void vka_vc_invalidate(void) { g_vc_ep++; __atomic_store_n(&g_mir_inval, vka_rp_fence(), __ATOMIC_RELAXED); }   // GPU writes the host could not follow (a raw global memory log full or missing): every copy is made again
 static void vgw_done_flush(void) {
     if (g_vgw_done_lost) { g_vgw_done_lost = 0; g_vc_ep++; }
     for (int i = 0; i < g_nvgw_done; i++) vgw_range(g_vgw_done[i].a, g_vgw_done[i].n, g_vgw_done[i].fence);
@@ -912,9 +942,11 @@ static void vc_resolve(vc_ent *e) {   // where the CPU writes e's bytes and wher
 }
 // A refresh or a GPU write not done, at frame f: 1 = the range has been at it 4 times, each within 3 frames of the last: guest RAM for 300 frames
 static int vc_churn(vc_ent *e, uint32_t f) {
-    e->churn = f - e->rframe <= 3 ? (uint8_t)(e->churn + 1) : 1; e->rframe = f;
+    // Lichii: count once per frame, not per validation (~46 submissions a frame made one pending GPU write a 300-frame cooldown); DM_VK_VB_CHURN_SUB=1: the old count
+    if (e->churn && e->rframe == f && !VKA_ENV("DM_VK_VB_CHURN_SUB", 0)) return 0;
+    e->churn =f - e->rframe <= 3 ? (uint8_t)(e->churn + 1) : 1; e->rframe = f;
     if (e->churn < 4) return 0;
-    e->churn = 0; e->cool = f + 300; vc_drop(e); return 1;
+    e->churn = 0; e->cool = f + (uint32_t)VKA_ENV("DM_VK_VB_COOL", 300); vc_drop(e); return 1;   // Lichii: DM_VK_VB_COOL = the cooldown in frames
 }
 // Sampled check (every 1024th bind from VRAM): the first 256 bytes of the range as the CPU sees them against their hash at the copy. A change the dirty tracker and the
 // GPU-write marks did not see is a copy shown stale: counted and logged ([RED], the first 8)
@@ -1078,9 +1110,55 @@ void vka_vc_stats(char *b, size_t n, double frames) {
       d0 = g_vc_dyn; db0 = g_vc_dyn_bytes; g0 = g_vc_big; im0 = g_vc_imemo; sh0 = g_vc_shared; }
     h0 = g_vc_hit; m0 = g_vc_miss; memcpy(w0, g_vc_why, sizeof w0); memcpy(c0, c, sizeof c0); y0[0] = g_vc_bytes_g; y0[1] = g_vc_bytes_v; ev0 = g_vc_evict; fl0 = faults;
 }
+// Lichii, opt-in experiments DM_VK_XP_UB_BAR / DM_VK_XP_SB_BAR (bytes, default 0 = off): a fragment-stage uniform buffer (UB), a read-only storage buffer of the fragment stage or
+// of a dispatch (SB) of up to that many bytes is copied at every draw into the BAR ring (vka_bar_scratch: DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT) and that span is bound, so the shader
+// reads VRAM, not guest RAM over PCIe. Nothing is kept between draws, so a CPU write cannot leave a copy stale. A range with a GPU write not done (vgw_state 2: the cache's
+// tracker, which hashes buffer + 64 KiB region, so a neighbour's write skips it too) is not copied: it is bound in place as before. Returns 0 = take the old path
+static uint64_t g_xb_bytes[2], g_xb_n[2], g_xb_nobar[2], g_xb_cap[2], g_xb_fail[2], g_xb_gpu[2];   // [0] UB, [1] SB
+static int bar_copy(int k, uint64_t cap, uint64_t addr, uint64_t size, uint64_t pad, VkDeviceSize align, VkDescriptorBufferInfo *bi) {
+    if (!cap || !size) return 0;
+    if (size > cap) { g_xb_cap[k]++; return 0; }
+    VkBuffer b; VkDeviceSize o;
+    if (vka_addr_run(addr, size, &b, &o) >= size) { vc_ent e = {.sb = b, .so = o, .size = size}; if (vgw_state(&e) == 2) { g_xb_gpu[k]++; return 0; } }
+    vka_span s; if (!vka_bar_scratch(size + pad, align, &s)) { g_xb_nobar[k]++; return 0; }
+    if (!cpu_read(addr, s.ptr, size)) { g_xb_fail[k]++; return 0; }   // (the old path then reads zeros / binds nothing, as before)
+    if (pad) memset((uint8_t *)s.ptr + size, 0, pad);
+    g_xb_bytes[k] += size + pad; g_xb_n[k]++;
+    *bi = (VkDescriptorBufferInfo){s.buf, s.off, size + pad}; return 1;
+}
+static uint64_t g_mir_full[4];   // DM_VK_SB_MIRROR whole copies by cause: ranges past MIR_P (or past the end), GPU write not placed, invalidation, CPU write log lost
+static uint64_t g_mb_st[6];   // DM_VK_SB_MIRROR_BOUND (below, mb_tally)
+static uint64_t g_mir_st[6];   // Lichii DM_VK_SB_MIRROR (mir_bind): bindings served, bound in place (copy pending or a GPU write in this submission), not mirrored, syncs that copied, bytes copied, whole-segment copies
+static uint64_t g_sbvc[4];   // Lichii DM_VK_SB_VC (ssbo_desc): served, refused by the cache, no size known, copy offset not storage-aligned
+static void census_stats(double frames);   // (below: DM_VK_CENSUS)
+void vka_xb_stats(char *b, size_t n, double frames) {
+    static uint64_t y0[2], n0[2], b0[2], c0[2], f0[2], g0[2];
+    census_stats(frames);
+    { static uint64_t s0[4]; uint64_t d[4]; for (int k = 0; k < 4; k++) { d[k] = g_sbvc[k] - s0[k]; s0[k] = g_sbvc[k]; }   // Lichii: DM_VK_SB_VC
+      if (d[0] | d[1] | d[2] | d[3]) VLOG("storage buffers from the VRAM cache per frame (DM_VK_SB_VC): %.1f served, %.1f refused by the cache, %.1f no size, %.1f copy not aligned",
+                                          d[0] / frames, d[1] / frames, d[2] / frames, d[3] / frames); }
+    { static uint64_t s0[6]; uint64_t d[6]; int any = 0; for (int k = 0; k < 6; k++) { d[k] = g_mir_st[k] - s0[k]; s0[k] = g_mir_st[k]; any |= d[k] != 0; }   // Lichii: DM_VK_SB_MIRROR
+      if (any) VLOG("storage-buffer mirror per frame (DM_VK_SB_MIRROR): %.1f bindings served, %.1f in place (copy pending or GPU write), %.1f not mirrored; %.1f syncs copied %.2f MiB, %.2f whole-segment copies",
+                    d[0] / frames, d[1] / frames, d[2] / frames, d[3] / frames, d[4] / frames / 1048576.0, d[5] / frames);
+      static uint64_t f0[4]; uint64_t e[4]; for (int k = 0; k < 4; k++) { e[k] = g_mir_full[k] - f0[k]; f0[k] = g_mir_full[k]; }
+      if (any) VLOG("storage-buffer mirror whole copies caused per frame: %.2f ranges past %d, %.2f GPU writes not placed, %.2f invalidations, %.2f CPU write logs lost",
+                    e[0] / frames, VKA_ENV("DM_VK_SB_MIRROR_P", 8192), e[1] / frames, e[2] / frames, e[3] / frames);
+      static uint64_t b0[6]; uint64_t c[6]; for (int k = 0; k < 6; k++) { c[k] = g_mb_st[k] - b0[k]; b0[k] = g_mb_st[k]; }
+      if (any && VKA_ENV("DM_VK_SB_MIRROR_BOUND", 0))
+          VLOG("storage-buffer mirror pages per frame (DM_VK_SB_MIRROR_BOUND): %.2f MiB bound by draws, %.2f MiB copied, %.2f MiB of the copied also bound; bindings %.1f marked, %.1f of no known size, %.1f over 16 MiB",
+               c[0] * 4096.0 / frames / 1048576.0, c[1] * 4096.0 / frames / 1048576.0, c[2] * 4096.0 / frames / 1048576.0, c[3] / frames, c[4] / frames, c[5] / frames); }
+    if (!g_xb_n[0] && !g_xb_n[1] && !g_xb_nobar[0] && !g_xb_nobar[1] && !g_xb_cap[0] && !g_xb_cap[1] && !g_xb_fail[0] && !g_xb_fail[1] && !g_xb_gpu[0] && !g_xb_gpu[1]) { if (n) b[0] = 0; return; }
+    snprintf(b, n, "BAR ring per frame (DM_VK_XP_UB_BAR): UB %.1f bindings, %.1f KiB copied; fallbacks: %.1f no BAR type, %.1f over the cap, %.1f read failed, %.1f GPU write not done. "
+             "(DM_VK_XP_SB_BAR): SB %.1f bindings, %.1f KiB copied; fallbacks: %.1f no BAR type, %.1f over the cap, %.1f read failed, %.1f GPU write not done",
+             (g_xb_n[0] - n0[0]) / frames, (g_xb_bytes[0] - b0[0]) / frames / 1024.0, (g_xb_nobar[0] - y0[0]) / frames, (g_xb_cap[0] - c0[0]) / frames, (g_xb_fail[0] - f0[0]) / frames, (g_xb_gpu[0] - g0[0]) / frames,
+             (g_xb_n[1] - n0[1]) / frames, (g_xb_bytes[1] - b0[1]) / frames / 1024.0, (g_xb_nobar[1] - y0[1]) / frames, (g_xb_cap[1] - c0[1]) / frames, (g_xb_fail[1] - f0[1]) / frames, (g_xb_gpu[1] - g0[1]) / frames);
+    for (int k = 0; k < 2; k++) { y0[k] = g_xb_nobar[k]; n0[k] = g_xb_n[k]; b0[k] = g_xb_bytes[k]; c0[k] = g_xb_cap[k]; f0[k] = g_xb_fail[k]; g0[k] = g_xb_gpu[k]; }
+}
 // A uniform buffer: bound in place when Vulkan's offset alignment allows, else a copy of what the CPU sees now (a GPU write earlier in this submission is missed: logged)
-static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
+// xcap: DM_VK_XP_UB_BAR's cap for this binding (0 = not an experiment's)
+static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi, uint64_t xcap) {
     if (!size || size > V.ub_range) size = size ? V.ub_range : 65536 < V.ub_range ? 65536 : V.ub_range;
+    if (bar_copy(0, xcap, addr, size, 0, V.ub_align, bi)) return 1;
     VkBuffer b; VkDeviceSize o;
     uint64_t run = vka_addr_run(addr, size, &b, &o);
     if (run && !(o % V.ub_align) && !(addr % V.ub_align)) { *bi = (VkDescriptorBufferInfo){b, o, run}; return 1; }
@@ -1090,11 +1168,181 @@ static int ubo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
     else VRED_ONCE("uniform buffer at %#llx is not in placed guest RAM: bound as a copy of the CPU's bytes", (unsigned long long)addr);
     *bi = (VkDescriptorBufferInfo){s.buf, s.off, size}; return 1;
 }
-static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
+// Lichii: DM_VK_SB_MIRROR (live, default 1 since mirp2 2026-11-30: C-E 36.8 -> 28.6 ms a frame; 0 = bind in place): a read-only storage buffer is bound to a VRAM mirror of the placed guest-RAM segment it lies in, at the same offset, instead of
+// reading guest RAM over PCIe. Nsight 2026-11-29: direct mode's shaders wait on L1TEX-class loads 59 % of the time against 17 % in the normal renderer; the census (C-E):
+// ~25,500 read-only storage bindings a frame, 64 MiB to 1 GiB each, all in 2 placed buffers of 1,032 MiB, so per-range copies (DM_VK_SB_VC) thrash. A mirror is the whole
+// segment, copied once with its pages write-protected. At each submission's start (vka_draw_sub_begin: in its own command buffer, after the barrier that orders it behind
+// the earlier work on its queue), the pages the CPU wrote since (the dirty tracker's second log: nvn_dirty_take_mirror, protected again as they are taken) and the ranges
+// the GPU wrote (vgw_range) are copied again, then a barrier before the draws. The game's NVN queues run on several Vulkan queues, which no barrier orders: a mirror
+// whose last reader or pending writer on another queue is not done waits (bound in place) until it is. A GPU write recorded in this submission, a mirror made in it, or
+// a copy still pending bind in place until the next submission's start. A segment table change re-checks each mirror; one whose segment moved or went is dropped.
+// shortcut: pages the dirty tracker never arms (the front end's command records) and the completion thread's event and counter writes are not followed; upgrade if a shader reads those through a storage buffer
+enum { MIR_N = 8, MIR_P = 8192, MIR_Q = NVN_DIRECT_MAX_QUEUES };
+typedef struct { VkBuffer src, buf; VkDeviceMemory mem; const uint8_t *h; VkDeviceSize size; uint64_t mgen, sub, gpu_sub, wfence, rf[MIR_Q]; int failed, full, wq, np; VkBufferCopy p[MIR_P]; uint64_t *bmb, *bmc; } mir_t;   // bmb, bmc: DM_VK_SB_MIRROR_BOUND's page bitmaps (bound, copied)
+static mir_t g_mir[MIR_N]; static int g_nmir;
+// Lichii (DM_VK_SB_MIRROR_BOUND=1, live): each frame, the mirrors' 4 KiB pages that draws bind (by the binding's known size: its own, else the descriptor's) against
+// the pages the syncs copied, summed over frames and logged with the mirror's line: how much of the copy volume an upload of only the bound ranges (the normal
+// renderer's buffer cache) would skip. Bindings of no known size bind to the segment's end and are only counted.
+// shortcut: bindings over 16 MiB are only counted, not marked; fine for a measurement
+static uint64_t g_mb_fr = ~0ull;   // g_mb_st (above):   // pages bound, copied, copied and bound; bindings marked, of no known size, over 16 MiB
+static void mb_mark(uint64_t **bm, const mir_t *m, VkDeviceSize o, uint64_t n) {
+    if (!n || o >= m->size || (!*bm && !(*bm = calloc((m->size >> 12) / 64 + 1, 8)))) return;
+    const uint64_t e = (o + n < m->size ? o + n : m->size) - 1;
+    for (uint64_t p = o >> 12; p <= e >> 12; p++) (*bm)[p >> 6] |= 1ull << (p & 63);
+}
+static void mb_tally(void) {   // a new frame: last frame's pages into g_mb_st, bitmaps cleared
+    if (vka_frame() == g_mb_fr) return;
+    g_mb_fr = vka_frame();
+    for (int i = 0; i < g_nmir; i++) {
+        mir_t *m = &g_mir[i]; const size_t w = (m->size >> 12) / 64 + 1;
+        for (size_t k = 0; k < w && (m->bmb || m->bmc); k++) {
+            const uint64_t x = m->bmb ? m->bmb[k] : 0, y = m->bmc ? m->bmc[k] : 0;
+            g_mb_st[0] += __builtin_popcountll(x); g_mb_st[1] += __builtin_popcountll(y); g_mb_st[2] += __builtin_popcountll(x & y);
+        }
+        if (m->bmb) memset(m->bmb, 0, w * 8);
+        if (m->bmc) memset(m->bmc, 0, w * 8);
+    }
+}
+int vka_rp_vkqueue(void);   // vka_exec.c
+static void mir_pend(mir_t *m, VkDeviceSize o, uint64_t n) {   // [o, o + n) to copy again (past MIR_P ranges: all of it)
+    if (m->full) return;
+    // Lichii: DM_VK_SB_MIRROR_P (live, default MIR_P): the ranges kept before a whole copy. mbound2 2026-11-30: at 512, 0.8 whole copies a frame (the 120 MiB
+    // segment) made ~96 of the ~110 MiB copied a frame
+    int cap = VKA_ENV("DM_VK_SB_MIRROR_P", MIR_P); if (cap < 1 || cap > MIR_P) cap = MIR_P;
+    if (o >= m->size) { m->full = 1; m->np = 0; g_mir_full[0]++; return; }
+    if (n > m->size - o) n = m->size - o;
+    if (m->np) { VkBufferCopy *l = &m->p[m->np - 1];   // (touches the last range: one range)
+        if (o <= l->srcOffset + l->size && o + n >= l->srcOffset) { const VkDeviceSize a = o < l->srcOffset ? o : l->srcOffset, e = o + n > l->srcOffset + l->size ? o + n : l->srcOffset + l->size;
+            l->srcOffset = l->dstOffset = a; l->size = e - a; return; } }
+    if (m->np >= cap) { m->full = 1; m->np = 0; g_mir_full[0]++; return; }
+    m->p[m->np++] = (VkBufferCopy){o, o, n};
+}
+static void mir_gw(VkBuffer b, VkDeviceSize o, uint64_t n, uint64_t f) {   // vgw_range: the GPU writes [o, o + n) of b (b NULL: anything; f UINT64_MAX: in this submission)
+    const int cur = f == UINT64_MAX, q = cur ? vka_rp_vkqueue() : -1; const uint64_t wf = cur ? vka_rp_fence() : f;
+    for (int i = 0; i < g_nmir; i++) {
+        mir_t *m = &g_mir[i];
+        if (m->failed || (b && m->src != b)) continue;
+        if (cur) m->gpu_sub = g_vc_sub;
+        if (wf > m->wfence) m->wfence = wf;
+        m->wq = m->wq == -2 || m->wq == q ? q : -1;   // (-2 none pending, -1 several queues or not known)
+        if (!b) { if (!m->full) g_mir_full[1]++; m->full = 1; m->np = 0; } else mir_pend(m, o, n);
+    }
+}
+static uint64_t mir_last(const mir_t *m) { uint64_t f = 0; for (int q = 0; q < MIR_Q; q++) if (m->rf[q] > f) f = m->rf[q]; return f; }   // its last reader's fence (fences complete in order)
+static void mir_free(mir_t *m) {   // its buffer goes once its last reader (or copy) is done
+    static struct { VkBuffer b; VkDeviceMemory mem; uint64_t f; } dead[MIR_N]; static int nd;
+    for (int i = 0; i < nd; i++) if (dead[i].f <= vka_done()) { vk.vkDestroyBuffer(V.dev, dead[i].b, NULL); vk.vkFreeMemory(V.dev, dead[i].mem, NULL); dead[i--] = dead[--nd]; }
+    if (m) { free(m->bmb); free(m->bmc); m->bmb = m->bmc = NULL; }
+    if (!m || !m->buf) return;
+    if (nd == MIR_N) { VRED_ONCE("storage-buffer mirror: a dropped mirror's memory is lost (8 already wait for their fences)"); return; }
+    dead[nd].b = m->buf; dead[nd].mem = m->mem; dead[nd].f = mir_last(m); nd++;
+}
+static uint64_t mir_seg(const uint8_t *h, VkBuffer *b) {   // the length of the segment that starts at h at offset 0 of its buffer *b, 0 = none
+    VkDeviceSize o = 0; *b = VK_NULL_HANDLE; uint64_t n = vka_addr_run((uint64_t)(uintptr_t)h, UINT64_MAX, b, &o);
+    return o ? 0 : n;
+}
+static mir_t *mir_get(uint64_t addr, VkBuffer b, VkDeviceSize o) {   // the mirror of b (addr lies in it at o), made on first use; NULL = b is not mirrored
+    const uint64_t mg = vka_mem_gen();
+    for (int i = 0; i < g_nmir; i++) {
+        mir_t *m = &g_mir[i]; VkBuffer b2;
+        if (m->mgen != mg) {   // (a refusal is tried again after a table change)
+            if (m->failed || mir_seg(m->h, &b2) != m->size || b2 != m->src) {
+                if (!m->failed) VLOG("storage-buffer mirror: %#llx+%#llx dropped (its segment changed)", (unsigned long long)(uintptr_t)m->h, (unsigned long long)m->size);
+                mir_free(m); g_mir[i--] = g_mir[--g_nmir]; continue; }
+            m->mgen = mg;
+        }
+        if (m->src == b) return m->failed ? NULL : m;
+    }
+    if (g_nmir == MIR_N) return NULL;
+    mir_t *m = &g_mir[g_nmir++]; memset(m, 0, sizeof *m); m->src = b; m->mgen = mg; m->failed = 1; m->wq = -2;
+    // Where the CPU writes it: the address itself (a physical pool; or, given in the game's terms, its host address) or the physical pages behind a virtual pool's alias.
+    // The segment must start at offset 0 of its buffer and lie in one tracked span (nvn_dirty_protect covers it)
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr; VkBuffer pb; VkDeviceSize po;
+    if (!nvn_dirty_span(p, 1) && !(nvn_vpool_phys(addr, 1, &p) > 0 && nvn_dirty_span(p, 1))
+        && !nvn_dirty_span(p = (const uint8_t *)(uintptr_t)nvn_direct_host_of(addr), 1)) {
+        VRED_ONCE("storage-buffer mirror: %#llx is in no tracked span: its segment is not mirrored", (unsigned long long)addr); return NULL; }
+    if (!vka_addr_run((uint64_t)(uintptr_t)p, 1, &pb, &po) || pb != b || po != o) {
+        VRED_ONCE("storage-buffer mirror: %#llx's CPU address %p is not at its offset %#llx: its segment is not mirrored", (unsigned long long)addr, (const void *)p, (unsigned long long)o); return NULL; }
+    const uint8_t *h = p - po; VkBuffer b2; const uint64_t n = mir_seg(h, &b2);
+    static uint64_t total; const uint64_t cap = (uint64_t)VKA_ENV("DM_VK_SB_MIRROR_MB", 2048) << 20;
+    if (b2 != b || n <= po || !nvn_dirty_span(h, n) || total + n > cap) {
+        VRED_ONCE("storage-buffer mirror: the segment of %#llx is not mirrored (%s)", (unsigned long long)addr,
+                  b2 != b || n <= po ? "it does not start at offset 0 of its buffer" : total + n > cap ? "over DM_VK_SB_MIRROR_MB" : "not one tracked span");
+        return NULL; }
+    VkBufferCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = n, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (vk.vkCreateBuffer(V.dev, &ci, NULL, &m->buf)) { m->buf = VK_NULL_HANDLE; VRED_ONCE("storage-buffer mirror: no buffer"); return NULL; }
+    VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, m->buf, &mr);
+    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);   // (VRAM outside the BAR, if there is such a type)
+    if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = t};
+    if (t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &m->mem) || vk.vkBindBufferMemory(V.dev, m->buf, m->mem, 0)) {
+        if (m->mem) vk.vkFreeMemory(V.dev, m->mem, NULL);
+        vk.vkDestroyBuffer(V.dev, m->buf, NULL); m->buf = VK_NULL_HANDLE; m->mem = VK_NULL_HANDLE; VRED_ONCE("storage-buffer mirror: no device memory"); return NULL; }
+    vka_mem_grew(mr.size); total += n;
+    m->h = h; m->size = n; m->full = 1; m->failed = 0;   // (copied at the next submission's start)
+    VLOG("storage-buffer mirror: %#llx+%#llx (%llu MiB, memory type %u)", (unsigned long long)(uintptr_t)h, (unsigned long long)n, (unsigned long long)(n >> 20), t);
+    return m;
+}
+// vka_draw_sub_begin: every mirror brought up to date in cb, before the submission's draws; m->sub = this submission when it was
+static void mir_sync(VkCommandBuffer cb) {
+    const uint64_t sub = g_vc_sub, done = vka_done(), fence = vka_rp_fence(); const int q = vka_rp_vkqueue();
+    const uint64_t inv = __atomic_exchange_n(&g_mir_inval, 0, __ATOMIC_RELAXED);
+    if (inv) g_mir_full[2]++;
+    for (int i = 0; inv && i < g_nmir; i++) { mir_t *m = &g_mir[i]; m->full = 1; m->np = 0; if (inv > m->wfence) m->wfence = inv; m->wq = -1; }
+    vgw_done_flush();   // (done GPU writes found by raw global memory logs reach mir_gw)
+    static nvn_dirty_range wr[4096];
+    const int nwr = nvn_dirty_take_mirror(wr, 4096); int any = 0;
+    for (int i = 0; i < g_nmir; i++) {
+        mir_t *m = &g_mir[i];
+        if (m->failed) continue;
+        if (m->sub && VKA_ENV("DM_VK_SB_MIRROR_FREEZE", 0)) { m->np = 0; m->full = 0; m->wq = -2; m->wfence = 0; continue; }   // (frozen: no copies)
+        const uintptr_t lo = (uintptr_t)m->h, hi = lo + m->size;
+        if (nwr < 0) { if (!m->full) g_mir_full[3]++; m->full = 1; m->np = 0; }   // (the log overflowed)
+        else for (int k = 0; k < nwr && !m->full; k++) {
+            const uintptr_t a = wr[k].lo > lo ? wr[k].lo : lo, e = wr[k].hi < hi ? wr[k].hi : hi;
+            if (a < e) { nvn_dirty_protect((const void *)a, e - a); mir_pend(m, a - lo, e - a); }   // (protected before the copy reads it: a write after is in the next take)
+        }
+        int wait = q < 0 || q >= MIR_Q || (m->wq != -2 && m->wq != q && m->wfence > done);
+        for (int k = 0; k < MIR_Q && !wait; k++) wait = k != q && m->rf[k] > done;
+        if (wait) continue;   // (an earlier reader or writer on another queue may still run: bound in place until it is done)
+        if (m->full) { nvn_dirty_protect(m->h, m->size); m->p[0] = (VkBufferCopy){0, 0, m->size}; m->np = 1; m->full = 0; g_mir_st[5]++; }
+        if (m->np) {
+            vk.vkCmdCopyBuffer(cb, m->src, m->buf, (uint32_t)m->np, m->p);
+            for (int k = 0; k < m->np; k++) { g_mir_st[4] += m->p[k].size; if (VKA_ENV("DM_VK_SB_MIRROR_BOUND", 0)) { mb_tally(); mb_mark(&m->bmc, m, m->p[k].dstOffset, m->p[k].size); } }
+            m->rf[q] = fence; any = 1;
+        }
+        m->np = 0; m->wfence = 0; m->wq = -2; m->sub = sub;
+    }
+    if (any) { vka_barrier(cb); g_mir_st[3]++; }
+}
+static VkBuffer mir_bind(uint64_t addr, VkBuffer b, VkDeviceSize o, uint64_t run, uint64_t need) {   // the mirror to bind [o, o + run) of b from (addr there), VK_NULL_HANDLE = bind in place; need: the binding's known size, 0 = none
+    mir_free(NULL);   // (dropped mirrors whose fence came)
+    mir_t *m = mir_get(addr, b, o); const int q = vka_rp_vkqueue();
+    if (!m) { g_mir_st[2]++; return VK_NULL_HANDLE; }
+    if (VKA_ENV("DM_VK_SB_MIRROR_BOUND", 0)) { mb_tally(); if (!need) g_mb_st[4]++; else if (need > 16u << 20) g_mb_st[5]++; else { mb_mark(&m->bmb, m, o, need); g_mb_st[3]++; } }
+    if (m->sub && VKA_ENV("DM_VK_SB_MIRROR_FREEZE", 0) && o + run <= m->size && q >= 0 && q < MIR_Q) { m->rf[q] = vka_rp_fence(); g_mir_st[0]++; return m->buf; }   // (frozen)
+    if (m->sub != g_vc_sub || m->full || m->np || m->gpu_sub == g_vc_sub || o + run > m->size || q < 0 || q >= MIR_Q) { g_mir_st[1]++; return VK_NULL_HANDLE; }
+    m->rf[q] = vka_rp_fence(); g_mir_st[0]++; return m->buf;
+}
+// Lichii (DM_VK_SB_VC, live, default 0): a read-only storage buffer of known size (bound, or from its descriptor: vka_res.dsize) is read from the VRAM vertex cache's copy
+// (vc_bind: CPU writes, GPU writes recorded in this submission or not done, and churn already refuse a copy), not from guest RAM over PCIe. Nsight 2026-11-29: direct mode's
+// shaders wait on L1TEX-class loads 59 % of the time against 17 % in the normal renderer, and uniform buffers in VRAM changed nothing (DM_VK_XP_STAGES A/B).
+// shortcut: a store by the same draw to the bytes it also reads read-only is not seen (its write is recorded after this bind); upgrade if a game does that
+static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi, uint64_t xcap, int ro, uint64_t dsize) {   // xcap: DM_VK_XP_SB_BAR's cap (0 = not an experiment's)
     VkBuffer b; VkDeviceSize o;
+    if (ro && VKA_ENV("DM_VK_SB_VC", 0)) {
+        const uint64_t n = size ? size : dsize;
+        if (!n || n > V.sb_range) g_sbvc[2]++;
+        else if (!vc_bind(addr, n, &b, &o)) g_sbvc[1]++;
+        else if (o % V.sb_align) g_sbvc[3]++;
+        else { g_sbvc[0]++; *bi = (VkDescriptorBufferInfo){b, o, (n + 3) & ~(VkDeviceSize)3}; return 1; }
+    }
     uint64_t run = vka_addr_run(addr, size ? size : V.sb_range, &b, &o);
     if (!run) { VRED_ONCE("storage buffer at %#llx is not in placed guest RAM: it is not bound", (unsigned long long)addr); return 0; }
     if (run > V.sb_range) run = V.sb_range;
+    VkBuffer mb = ro && VKA_ENV("DM_VK_SB_MIRROR", 1) ? mir_bind(addr, b, o, run, size ? size : dsize) : VK_NULL_HANDLE;
+    if (mb) { *bi = (VkDescriptorBufferInfo){mb, o, run}; return 1; }
+    if (bar_copy(1, xcap, addr, run, (4 - (run & 3)) & 3, V.sb_align, bi)) return 1;   // (rounded up to 4: the padding reads zeros)
     *bi = (VkDescriptorBufferInfo){b, o, run}; return 1;
 }
 // Driver segments (c0, c2, the push bank) and raw global memory's table, kept from the last draw of this submission that filled them: a draw whose segment holds the same
@@ -1103,11 +1351,11 @@ static int ssbo_desc(uint64_t addr, uint64_t size, VkDescriptorBufferInfo *bi) {
 // Graphics stages only: an indirect dispatch's counts are copied into its c0 by the GPU (vka_dispatch). A span lives until the submission's fence (vka_scratch_retire at
 // its commit), so the memo is forgotten at each submission's start (vka_draw_sub_begin)
 typedef struct { VkBuffer buf; VkDeviceSize off; } c0_at;
-static struct { int valid; vka_span s; uint8_t b[DMSH_DRV_SIZE]; } g_dm[VKA_NSTAGE][3];
+static struct { int valid, pool; vka_span s; uint64_t gen, mgen; uint32_t binst, samples; uint8_t b[DMSH_DRV_SIZE]; } g_dm[VKA_NSTAGE][3];   // gen .. samples: DM_VK_DRV_GEN's key
 static struct { int valid; uint64_t gen; vka_span s; } g_gm;
 static struct { int valid; uint32_t ref; vka_span s; } g_sm_ref;   // the support buffer with the alpha test's reference (stage_writes)
-static int g_drv_memo = 1; static uint64_t g_dm_hit, g_dm_miss;
-static void drv_memo_reset(void) { for (int st = 0; st < VKA_NSTAGE; st++) for (int b = 0; b < 3; b++) g_dm[st][b].valid = 0; g_gm.valid = 0; g_sm_ref.valid = 0; g_drv_memo = VKA_ENV("DM_VK_DRV_MEMO", 1); }
+static int g_drv_memo = 1, g_drv_gen; static uint64_t g_dm_hit, g_dm_miss;
+static void drv_memo_reset(void) { for (int st = 0; st < VKA_NSTAGE; st++) for (int b = 0; b < 3; b++) g_dm[st][b].valid = 0; g_gm.valid = 0; g_sm_ref.valid = 0; g_drv_memo = VKA_ENV("DM_VK_DRV_MEMO", 1); g_drv_gen = VKA_ENV("DM_VK_DRV_GEN", 0); }
 static int drv_seg(const vka_dstate *d, int st, int bank, int pool, VkDescriptorBufferInfo *bi, c0_at *c0, const vka_shader *sh) {
     size_t sz = vka_drv_size(bank); vka_span s;
     if (bank == VKA_BANK_NVN2_CS_C0) {   // Lichii: a recompiled compute shader's c[0] in its own layout (nvn_recompile.c)
@@ -1122,11 +1370,14 @@ static int drv_seg(const vka_dstate *d, int st, int bank, int pool, VkDescriptor
     int bi_ = bank == 0 ? 0 : bank == 2 ? 1 : bank == DMSH_PUSH_BANK ? 2 : -1;
     if (g_drv_memo && bi_ >= 0 && st != 5 && sz <= DMSH_DRV_SIZE) {
         static uint8_t tmp[DMSH_DRV_SIZE];
-        vka_drv_fill(&d->b, st, bank, pool, tmp);
         typeof(g_dm[0][0]) *m = &g_dm[st][bi_];
-        if (m->valid && !memcmp(m->b, tmp, sz)) { g_dm_hit++; *bi = (VkDescriptorBufferInfo){m->s.buf, m->s.off, sz}; return 1; }
+        // DM_VK_DRV_GEN: nothing the fill reads has changed since the slot was filled or last compared (d->gen: vka_state_op; base_instance, samples: per draw; vka_mem_gen: nvn_direct_guest_of's map), so skip the fill and the compare
+        const uint64_t mg = g_drv_gen ? vka_mem_gen() : 0;
+        if (g_drv_gen && m->valid && m->gen == d->gen[st] && m->pool == pool && m->mgen == mg && m->binst == d->b.base_instance && m->samples == d->b.samples) { g_dm_hit++; *bi = (VkDescriptorBufferInfo){m->s.buf, m->s.off, sz}; return 1; }
+        vka_drv_fill(&d->b, st, bank, pool, tmp);
+        if (m->valid && !memcmp(m->b, tmp, sz)) { m->gen = d->gen[st]; m->pool = pool; m->mgen = mg; m->binst = d->b.base_instance; m->samples = d->b.samples; g_dm_hit++; *bi = (VkDescriptorBufferInfo){m->s.buf, m->s.off, sz}; return 1; }
         if (!vka_scratch(sz, V.ub_align, &s)) return 0;
-        memcpy(s.ptr, tmp, sz); memcpy(m->b, tmp, sz); m->s = s; m->valid = 1; g_dm_miss++;
+        memcpy(s.ptr, tmp, sz); memcpy(m->b, tmp, sz); m->s = s; m->valid = 1; m->gen = d->gen[st]; m->pool = pool; m->mgen = mg; m->binst = d->b.base_instance; m->samples = d->b.samples; g_dm_miss++;
         *bi = (VkDescriptorBufferInfo){s.buf, s.off, sz};
         return 1;
     }
@@ -1220,6 +1471,43 @@ static inline uint64_t cntvct(void) { struct timespec ts; clock_gettime(CLOCK_MO
 #else
 static inline uint64_t cntvct(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
 #endif
+// Lichii (DM_VK_CENSUS=1, live): what the shaders read from guest memory, by class and stage, with the bound sizes and the guest-RAM footprint (distinct placed
+// buffers, lowest to highest byte bound in each), logged with the replay statistics (vka_xb_stats). Measures what a VRAM mirror of the pools would have to hold
+enum { CS_UB, CS_SB_RO, CS_SB_RW, CS_TB_RO, CS_TB_RW, CS_GMEM, CS_N, CS_ST = 9, CS_BK = 7, CS_NB = 256 };
+static uint64_t g_cs_n[CS_N][CS_ST], g_cs_bk[CS_N][CS_BK], g_cs_frames0;
+static struct { VkBuffer b; VkDeviceSize lo, hi; uint32_t cls; } g_cs_buf[CS_NB]; static int g_cs_nbuf, g_cs_lost;
+static void census(int st, int cls, VkBuffer b, VkDeviceSize off, VkDeviceSize range) {
+    if (!VKA_ENV("DM_VK_CENSUS", 0)) return;
+    g_cs_n[cls][st >= 0 && st < CS_ST - 1 ? st : CS_ST - 1]++;
+    static const uint64_t lim[CS_BK - 1] = {65536, 1 << 20, 16 << 20, 64 << 20, 256ull << 20, 1ull << 30};
+    int k = 0; while (k < CS_BK - 1 && range >= lim[k]) k++;
+    g_cs_bk[cls][k]++;
+    if (!b || cls == CS_UB || cls == CS_GMEM) return;
+    for (int i = 0; i < g_cs_nbuf; i++) if (g_cs_buf[i].b == b) {
+        if (off < g_cs_buf[i].lo) g_cs_buf[i].lo = off; if (off + range > g_cs_buf[i].hi) g_cs_buf[i].hi = off + range; g_cs_buf[i].cls |= 1u << cls; return; }
+    if (g_cs_nbuf == CS_NB) { g_cs_lost++; return; }
+    g_cs_buf[g_cs_nbuf++] = (__typeof__(g_cs_buf[0])){b, off, off + range, 1u << cls};
+}
+static void census_stats(double frames) {
+    static const char *cn[CS_N] = {"UB", "SB read-only", "SB written", "texel read-only", "texel written", "raw global map"};
+    int any = 0; for (int c = 0; c < CS_N; c++) for (int t = 0; t < CS_ST; t++) any |= g_cs_n[c][t] != 0;
+    if (!any) return;
+    char b[1800]; size_t o = 0;
+    o += (size_t)snprintf(b + o, sizeof b - o, "census per frame (DM_VK_CENSUS; stages V F G TC TE C task mesh texel?; sizes <64K <1M <16M <64M <256M <1G >=1G):");
+    for (int c = 0; c < CS_N && o < sizeof b; c++) {
+        o += (size_t)snprintf(b + o, sizeof b - o, " | %s:", cn[c]);
+        for (int t = 0; t < CS_ST && o < sizeof b; t++) o += (size_t)snprintf(b + o, sizeof b - o, " %.0f", g_cs_n[c][t] / frames);
+        o += (size_t)snprintf(b + o, sizeof b - o, " / sizes");
+        for (int k = 0; k < CS_BK && o < sizeof b; k++) o += (size_t)snprintf(b + o, sizeof b - o, " %.0f", g_cs_bk[c][k] / frames);
+    }
+    double mib[CS_N] = {0}, all = 0; int nb[CS_N] = {0};
+    for (int i = 0; i < g_cs_nbuf; i++) { double m = (g_cs_buf[i].hi - g_cs_buf[i].lo) / 1048576.0; all += m;
+        for (int c = 0; c < CS_N; c++) if (g_cs_buf[i].cls >> c & 1) { mib[c] += m; nb[c]++; } }
+    if (o < sizeof b) o += (size_t)snprintf(b + o, sizeof b - o, " | footprint over these frames: %d placed buffers, %.0f MiB (SB read-only %d / %.0f MiB, SB written %d / %.0f MiB, texel read-only %d / %.0f MiB, texel written %d / %.0f MiB)%s",
+                                             g_cs_nbuf, all, nb[1], mib[1], nb[2], mib[2], nb[3], mib[3], nb[4], mib[4], g_cs_lost ? ", table full" : "");
+    VLOG("%s", b);
+    memset(g_cs_n, 0, sizeof g_cs_n); memset(g_cs_bk, 0, sizeof g_cs_bk); g_cs_nbuf = 0; g_cs_lost = 0;
+}
 // Lichii: texel buffers. A view of a buffer texture's storage where it lies in placed guest RAM, in its NVN format (vka_tex_id_buffer), as the console's texture header
 // describes it to the shader. Views are made on the recording thread, once per submission for the same range and format, and destroyed once the GPU reached the
 // fence of the submission that made them (vka_tbuf_retire at its commit). Orbitals' (Unreal Engine 5) particle and compute shaders read and write theirs this way
@@ -1267,6 +1555,7 @@ static VkBufferView tbuf_view(const vka_shader *sh, const vka_res *r) {
                  (unsigned long long)o, (unsigned long long)align); }
         return VK_NULL_HANDLE;
     }
+    census(-1, storage && (r->flags & DMSH_VK_BF_RW) ? CS_TB_RW : CS_TB_RO, b, o, run);
     if (storage && (r->flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(addr, run);   // the shader may store into it
     return tbv_get(b, o, run, f);
 }
@@ -1314,8 +1603,12 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
             int storage = r[i].desc == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             switch (r[i].what) {
-            case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi) : ubo_desc(r[i].addr, r[i].size, bi);
+            case VKA_R_BUF: { const int xm = VKA_ENV("DM_VK_XP_STAGES", 0);   // Lichii: stage mask (bit = st) for the two experiments; 0 = fragment (+ compute for SB) as before
+                ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi, !(r[i].flags & DMSH_VK_BF_RW) && (xm ? xm >> st & 1 : st == 1 || st == 5) ? (uint64_t)VKA_ENV("DM_VK_XP_SB_BAR", 0) : 0,
+                                         !(r[i].flags & DMSH_VK_BF_RW), r[i].dsize)
+                             : ubo_desc(r[i].addr, r[i].size, bi, (xm ? xm >> st & 1 : st == 1) ? (uint64_t)VKA_ENV("DM_VK_XP_UB_BAR", 0) : 0); }
                 if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(r[i].addr, bi->range);   // the shader may store into it
+                if (ok) census(st, !storage ? CS_UB : (r[i].flags & DMSH_VK_BF_RW) ? CS_SB_RW : CS_SB_RO, bi->buffer, bi->offset, bi->range);
                 break;
             case VKA_R_C1: if (sh->c1_len) *bi = (VkDescriptorBufferInfo){sh->c1.buf, sh->c1.off, (sh->c1_len + 15) & ~(VkDeviceSize)15}; else ok = 0; break;
             case VKA_R_SUPPORT:
@@ -1332,7 +1625,7 @@ static int stage_writes(const vka_dstate *d, int st, const vka_shader *sh, const
                 if (!drv_seg(d, st, r[i].bank, pool, bi, c0, sh)) return 0;
                 if (g_prof) g_ps[3] += cntvct() - td_;
                 break; }
-            case VKA_R_GMEM_MAP: ok = gmem_map(bi); break;
+            case VKA_R_GMEM_MAP: ok = gmem_map(bi); census(st, CS_GMEM, VK_NULL_HANDLE, 0, 0); break;
             case VKA_R_GMEM_LOG: ok = gmem_log(bi); break;
             case VKA_R_SHARED_SPILL: ok = st == 5 && g_spill_range && g_spill.buf; if (ok) *bi = (VkDescriptorBufferInfo){g_spill.buf, g_spill.off, g_spill_range}; break;
             case VKA_R_LOOP_GUARD: ok = sh->loop_guard.buf != VK_NULL_HANDLE; if (ok) *bi = (VkDescriptorBufferInfo){sh->loop_guard.buf, sh->loop_guard.off, 16}; break;   // (Lichii, nvn_recompile.c)
@@ -1519,8 +1812,14 @@ static int stage_bind(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], int
     *any_pool |= g_wk.pool[st];
     return stage_writes(d, st, s, g_wk.r[st], n, g_wk.pool[st], st == 5 ? c0 : NULL);
 }
+// DM_VK_SET_SKIP=1 (live, default 0): the pixel shader set (VKA_SET_FS) and the pool set are not bound again when this bind point already has them, with the same layout, in this command buffer
+// (no dynamic offsets). lay: the layout every set of the bind point was last bound with; a draw or dispatch with another layout forgets them (sets 1.. are disturbed by an incompatible set 0 push or bind).
+// vka_dyn_invalidate forgets them too: a new command buffer or part, and every helper pass that binds sets or a pipeline of its own (compute VRS, nanscan, FSR, DLSS, the stencil clear)
+static struct { VkPipelineLayout lay; VkDescriptorSet fs, pool; } g_bs[2];
 static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, VkPipelineBindPoint bp, c0_at *c0) {
     g_w.n = 0;
+    const int bc = bp == VK_PIPELINE_BIND_POINT_COMPUTE, skip = VKA_ENV("DM_VK_SET_SKIP", 0);
+    if (g_bs[bc].lay != lay->layout) g_bs[bc].lay = lay->layout, g_bs[bc].fs = g_bs[bc].pool = VK_NULL_HANDLE;   // (before set 0 is pushed or bound with it)
     if (vka_scale_on()) memset(&g_scale_push, 0, sizeof g_scale_push);
     int any_pool = 0;
     const int fs_own = bp == VK_PIPELINE_BIND_POINT_GRAPHICS && lay->set_fs;   // (Lichii: the pixel shader's writes go to its own set, after the others)
@@ -1554,11 +1853,11 @@ static int bind_sets(const vka_dstate *d, vka_shader *const sh[VKA_NSTAGE], cons
     g_w.n = nall;
     if (fs_own) {
         VkDescriptorSet fs = fs_set_of(lay->set_fs, g_w.w + npre, nall - npre); if (!fs) return 0;
-        vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, VKA_SET_FS, 1, &fs, 0, NULL);
+        if (!skip || g_bs[bc].fs != fs) { vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, VKA_SET_FS, 1, &fs, 0, NULL); g_bs[bc].fs = fs; }
     }
     if (g_prof) g_ps[2] += cntvct() - t2_;
     if (any_pool && bp == VK_PIPELINE_BIND_POINT_COMPUTE && vka_tex_lazy_pending()) vka_tex_lazy_make(g_cb);   // (Lichii: as make_images does for draws; no pass is open)
-    if (any_pool) { VkDescriptorSet ps = vka_bindless_set(); if (ps) vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, 1, 1, &ps, 0, NULL); else VRED_ONCE("a shader reads the texture pool and there is no pool set"); }
+    if (any_pool) { VkDescriptorSet ps = vka_bindless_set(); if (ps) { if (!skip || g_bs[bc].pool != ps) { vk.vkCmdBindDescriptorSets(g_cb, bp, lay->layout, 1, 1, &ps, 0, NULL); g_bs[bc].pool = ps; } } else VRED_ONCE("a shader reads the texture pool and there is no pool set"); }
     if (vka_scale_on()) {   // the render scale's push constants (Lichii's RescalingLayout): every layout has them while it scales (vka_pso.c pipe_layout)
         g_scale_push.down = bp == VK_PIPELINE_BIND_POINT_GRAPHICS && R.scaled ? (float)(1u << vka_scale_shift) / (float)vka_scale_up : 1.0f;
         if (!g_scale_pushed.valid || memcmp(&g_scale_pushed.p, &g_scale_push, sizeof g_scale_push)) {
@@ -1781,7 +2080,7 @@ static void ib_bind(VkBuffer b, VkDeviceSize o, VkIndexType t) {
     if (IB.valid && g_vb_filter && IB.b == b && IB.o == o && IB.t == t) return;
     vk.vkCmdBindIndexBuffer(g_cb, b, o, t); IB.valid = 1; IB.b = b; IB.o = o; IB.t = t;
 }
-void vka_dyn_invalidate(void) { DY.valid = 0; VB.valid = 0; IB.valid = 0; g_pd[0].n = g_pd[1].n = 0; g_scale_pushed.valid = 0; g_area_pushed.valid = 0; }
+void vka_dyn_invalidate(void) { DY.valid = 0; VB.valid = 0; IB.valid = 0; g_pd[0].n = g_pd[1].n = 0; memset(g_bs, 0, sizeof g_bs); g_scale_pushed.valid = 0; g_area_pushed.valid = 0; }
 #define PT(i) do { if (g_prof) { uint64_t t_ = cntvct(); if ((i) > 0 && g_pt_ph == (i) - 1) g_pt[(i) > 0 ? (i) - 1 : 0] += t_ - g_pt_last; g_pt_last = t_; g_pt_ph = (i); } } while (0)
 void vka_draw_prof(char *b, size_t n, double draws) {
     if (!g_prof || draws <= 0) { if (n) b[0] = 0; return; }
@@ -2213,7 +2512,9 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         if (sb && (uint64_t)dp->x * dp->y * dp->z > ns) spill_dispatch((uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z, ns);
         else vk.vkCmdDispatch(g_cb, (uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z);
     }
-    vka_barrier(g_cb);   // (also frees the shared memory spill buffer for the next dispatch)
+    // DM_VK_CS_BAR=1 (pr2369): only the dispatch's own shader writes, to everything after (image stores, VRS fill, indirect args and transfers included); a spill dispatch keeps the full barrier (it frees the shared memory spill buffer for the next dispatch)
+    if (!sb && VKA_ENV("DM_VK_CS_BAR", 0)) vka_barrier_from(g_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+    else vka_barrier(g_cb);
     g_dispatches++;
 }
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines) {

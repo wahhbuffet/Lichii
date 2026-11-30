@@ -57,9 +57,15 @@ void vka_gp_part(VkCommandBuffer cb) { if (!vka_gp_active) return; g_cb = cb; ma
 
 typedef struct { int i; double ms; } step;
 static int by_ms(const void *a, const void *b) { double d = ((const step *)b)->ms - ((const step *)a)->ms; return d > 0 ? 1 : d < 0 ? -1 : 0; }
+static uint64_t t[NQ]; static int g_tries;   // the timestamps; polls made after vka_done() passed the frame's last fence
+// Non-blocking: 1 = every timestamp of the frame is available and in t. (vka_done() is no proof: a CPU-only fence after the frame's can move it past a fence the GPU still runs)
+static int fetch(void) {
+    static uint64_t raw[2 * NQ];   // value, availability
+    (void)g_get(V.dev, g_qp, 0, (uint32_t)g_n, sizeof raw, raw, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);   // (VK_NOT_READY: the availability words say which)
+    for (int i = 0; i < g_n; i++) { if (!raw[2 * i + 1]) return 0; t[i] = raw[2 * i]; }
+    return 1;
+}
 static void report(void) {
-    static uint64_t t[NQ];
-    if (g_get(V.dev, g_qp, 0, (uint32_t)g_n, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) { VLOG("gpu prof: frame %llu: results not ready", (unsigned long long)g_frame); return; }
     static step s[NQ]; int ns = 0; double tot = 0, pass = 0, xfer = 0, bare = 0, first = 0; int npass = 0;
     static int prev[NQ]; static step ds[NQ]; int nd = 0;   // prev: each step's mark before it that is not a draw's; ds: the draws' own times
     for (int i = 1, p = 0; i < g_n; i++) {
@@ -115,12 +121,21 @@ static void report(void) {
         VLOG("gpu prof: draws by %s shader (%d):%s", by ? "vertex" : "pixel", na, line);
     }
 }
+// 1 = the profile is finished with (reported, or given up on); 0 = the GPU has not written all its timestamps yet, asked again at the next submission. The pool is reset only
+// after this returns 1, so a pool in flight is never reset
+static int poll(void) {
+    if (!fetch()) {
+        if (vka_done() < g_fence || ++g_tries < 64) return 0;   // (given up: 64 submissions after the fence is done, a timestamp never written)
+        VLOG("gpu prof: frame %llu: results not ready", (unsigned long long)g_frame); return 1;
+    }
+    report(); return 1;
+}
 // mtl_sub_begin, after the command buffer begins: arms the profile at a new frame, reports a finished one
 void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame) {
     if (g_sub_frame_set) frame = g_sub_frame;
-    if (g_state == 2 && vka_done() >= g_fence) { report(); g_state = 0; }
-    if (g_state == 1 && frame != g_frame) { g_state = 2; vka_gp_active = 0; g_cb = VK_NULL_HANDLE; }
-    if (g_state == 2 && vka_done() >= g_fence) { report(); g_state = 0; }
+    if (g_state == 2 && poll()) g_state = 0;
+    if (g_state == 1 && frame != g_frame) { g_state = 2; g_tries = 0; vka_gp_active = 0; g_cb = VK_NULL_HANDLE; }
+    if (g_state == 2 && poll()) g_state = 0;
     if (g_state == 0) {
         int every = VKA_ENV("DM_VK_GPUPROF", 0);
         if (every <= 0 || frame == g_frame || (g_last_frame && frame < g_last_frame + (uint64_t)every) || !init()) return;

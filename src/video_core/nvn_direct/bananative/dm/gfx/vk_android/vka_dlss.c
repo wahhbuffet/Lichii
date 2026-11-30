@@ -104,7 +104,7 @@ void vka_dlss_eval(VkCommandBuffer cb, const p_dlss *c) {
     VkPipeline p = sv && dv && sampled && ready() ? pipeline(df.view) : VK_NULL_HANDLE;
     if (fsr && !p) { VRED_ONCE("DLSS evaluation: FSR 3 ran but its output could not be drawn into the output: not evaluated"); return; }
     if (p) {
-        VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+        VkRenderingAttachmentInfo a = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VKA_ENV("DM_VK_DISCARD", 0) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};   // (DM_VK_DISCARD: the pass draws every pixel of its render area)
         const VkRect2D rc = {{cx0, cy0}, {(uint32_t)(cx1 - cx0), (uint32_t)(cy1 - cy0)}};
         VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = rc, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &a};
         VkDescriptorImageInfo ii = {g_samp, sv, VK_IMAGE_LAYOUT_GENERAL};

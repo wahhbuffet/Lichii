@@ -2326,8 +2326,10 @@ NVN(nvnCommandBufferSetPrimitiveRestart, void, NVNcommandBuffer *c, uint32_t en,
 NVN(nvnCommandBufferSetRasterizerDiscard, void, NVNcommandBuffer *c, uint32_t en) { REC(c, OP_RAST_DISCARD, p_rast_discard)->on = (en & 0xff) != 0; }
 NVN(nvnCommandBufferSetTiledCacheAction, void, NVNcommandBuffer *c, NVNtiledCacheAction a) { (void)c; (void)a; }        // Tegra tiled cache hint, no Metal equivalent
 // A bound target's contents may be discarded: they are undefined afterwards, so keeping them is correct (The Great Ace Attorney Chronicles discards colour target 0)
-NVN(nvnCommandBufferDiscardColor, void, NVNcommandBuffer *c, int i) { (void)c; (void)i; }
-NVN(nvnCommandBufferDiscardDepthStencil, void, NVNcommandBuffer *c) { (void)c; }
+// DM_VK_DISCARD (default 0): the replay turns the next load of the discarded target into LOAD_OP_DONT_CARE (vka_draw.c rp_begin). Not recorded with the switch off: nothing changes then, not even the command memory used
+static int discard_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_DISCARD"); on = e && atoi(e) != 0; } return on; }
+NVN(nvnCommandBufferDiscardColor, void, NVNcommandBuffer *c, int i) { if (discard_on()) *REC(c, OP_DISCARD, p_discard) = (p_discard){i, 0}; }
+NVN(nvnCommandBufferDiscardDepthStencil, void, NVNcommandBuffer *c) { if (discard_on()) *REC(c, OP_DISCARD, p_discard) = (p_discard){-1, 0}; }
 NVN(nvnCommandBufferSetTiledCacheTileSize, void, NVNcommandBuffer *c, int w, int h) { (void)c; (void)w; (void)h; }
 NVN_NOPROTO(nvnCommandBufferSetColorReductionEnable, void, NVNcommandBuffer *c, uint32_t en) { (void)c; (void)en; }   // color compression hints
 NVN_NOPROTO(nvnCommandBufferSetColorReductionThresholds, void, NVNcommandBuffer *c, int cls, const int *t) { (void)c; (void)cls; (void)t; }

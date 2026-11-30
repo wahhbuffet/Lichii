@@ -42,11 +42,11 @@ CAP_SIZE(p_dlss, 184); CAP_OFF(p_dlss, color, 0); CAP_OFF(p_dlss, output, 8); CA
 CAP_SIZE(p_coopvec_convert, 56); CAP_OFF(p_coopvec_convert, src, 0); CAP_OFF(p_coopvec_convert, dst, 8);
 CAP_SIZE(p_wait_sync, 8); CAP_SIZE(p_vrs_image, 32); CAP_OFF(p_vrs_image, tex, 0); CAP_SIZE(p_enable_cond, 16); CAP_OFF(p_enable_cond, addr, 8);
 CAP_SIZE(p_bind_defer, 32); CAP_OFF(p_bind_defer, n, 12); CAP_OFF(p_bind_defer, src, 16); CAP_SIZE(p_push_defer, 16); CAP_OFF(p_push_defer, size, 4); CAP_OFF(p_push_defer, src, 8);
-_Static_assert(OP_COUNT_ == 70, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
+_Static_assert(OP_COUNT_ == 71, "nvn_capture.c: a record op was added or removed: give it a case in cap_rec_fields");
 
 const char *cap_layout(void) {
     // sizes and pointer offsets as the walk knows them (the asserts above hold them to nvn_obj.h); bump this text with any change to the walk
-    return "format 1\nops 70\n"
+    return "format 1\nops 71\n"
            "tex_t 128 mem 88 pool 96 serial 120\npool_t 40\ndpool_t 24\nprog_t 112\nsync_t 16\nsamp_par 40\nview_t 16\n"
            "p_set_rt 240 color 8 depth 208\np_bind_program 16\np_bind_vbuf 264 r 8\np_bind_vbuf1 16 addr 8\np_bind_buf 24 addr 8\np_bind_ubo_small 16 addr 8\n"
            "p_bind_handles 280 src 16\np_bind_tex1 24 nobase 0x100 short 16\np_bind_state short\np_draw 56 ind 24 mdi_cnt 32\np_draw_idx 64 ibuf 24 ind 32 mdi_cnt 40\np_dispatch 32 ind 24\np_set_pool 8\n"
@@ -75,7 +75,7 @@ int cap_rec_fields(uint32_t op, uint8_t *payload, uint32_t size, const cap_ops *
         case OP_END: case OP_BEGIN: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_STATE: case OP_BIND_VATTR:
         case OP_BIND_VSTREAM: case OP_BIND_TEX1: case OP_STENCIL: case OP_POLY_OFFSET: case OP_BARRIER: case OP_COPY_STRIDE: case OP_BLEND_COLOR: case OP_RESET_COUNTER:
         case OP_DEPTH_CLAMP: case OP_RAST_DISCARD: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_DEPTH_BOUNDS: case OP_DRAW_TEX:   // OP_DRAW_TEX: a texture handle, read through the pools at replay
-        case OP_PATCH_SIZE: case OP_TESS_LEVELS: case OP_SAMPLE_MASK: case OP_RASTER: case OP_VRS_PALETTE: case OP_DEBUG_LABEL: case OP_EXCL_SCISSOR:
+        case OP_PATCH_SIZE: case OP_TESS_LEVELS: case OP_SAMPLE_MASK: case OP_RASTER: case OP_VRS_PALETTE: case OP_DEBUG_LABEL: case OP_EXCL_SCISSOR: case OP_DISCARD:
             return 1;
         case OP_WAIT_SYNC: return HAS(0) && ops->obj(ctx, CAP_K_SYNC, F(0), payload, (uint32_t)plen);
         case OP_VRS_IMAGE: return HAS(0) && ops->obj(ctx, CAP_K_TEX, F(0), payload, (uint32_t)plen);
