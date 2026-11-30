@@ -416,7 +416,7 @@ jobs:
           if command -v ccache > /dev/null; then ccache --zero-stats; else sccache --zero-stats; fi
           targets="lichii lichii-cmd"
           # (a branch whose src/CMakeLists.txt does not add src/updater has no updater target)
-          if [[ "${{ matrix.platform }}" == windows* ]] && cmake --build build/release --target help | grep -q '^lichii-updater'; then targets="$targets lichii-updater"; fi
+          if [[ "${{ matrix.platform }}" == windows* ]] && cmake --build build/release --target help | grep -q 'lichii-updater'; then targets="$targets lichii-updater"; fi
           cmake --build build/release --target $targets --parallel
           if command -v ccache > /dev/null; then ccache --show-stats; else sccache --show-stats; fi
 
