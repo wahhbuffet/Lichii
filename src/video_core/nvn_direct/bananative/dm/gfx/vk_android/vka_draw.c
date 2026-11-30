@@ -908,7 +908,7 @@ static void vgw_range(uint64_t addr, uint64_t n, uint64_t f) {   // [addr, addr 
 // Lichii, burst log (2026-11-30): each distinct GPU write of 32 MiB or more (address, size, source, shader) once, the first 64; their count a frame in the bursts line
 static uint64_t g_vb_big, g_vb_big_bytes;
 void vka_vc_gpu_write(uint64_t addr, uint64_t n, int tag, uint64_t key) {
-    if (n >= (32u << 20)) {
+    if (n >= (32u << 20) && VKA_ENV("DM_VK_BURST_LOG", 0)) {   // (test runs only: DM_VK_BURST_LOG=1)
         static const char *const src[] = {"buffer copy", "buffer fill", "inline update", "storage buffer the shader may write (whole bound range)", "texel buffer the shader may write", "texture → buffer copy"};
         static struct { uint64_t a, n, key; int tag; } seen[64]; static int nseen;
         int i = 0; while (i < nseen && !(seen[i].a == addr && seen[i].n == n && seen[i].tag == tag && seen[i].key == key)) i++;
@@ -1155,7 +1155,7 @@ void vka_vc_stats(char *b, size_t n, double frames) {
       d0 = g_vc_dyn; db0 = g_vc_dyn_bytes; g0 = g_vc_big; im0 = g_vc_imemo; sh0 = g_vc_shared; }
     { static uint64_t lg0, lp0, gu0; VLOG("VRAM vertex cache per frame: %.2f raw global store pages found after their submission (%.2f changed a tracked range), %.2f store logs bound unread",
         (g_vc_late_pages - lp0) / frames, (g_vc_late_gw - lg0) / frames, (g_vc_gml_unread - gu0) / frames); lg0 = g_vc_late_gw; lp0 = g_vc_late_pages; gu0 = g_vc_gml_unread; }
-    { static uint64_t gr0[3], grb0, a0[3], t0[3], k0[2], sr0, sc0, so0, p0, pb0, bg0, bgb0;
+    if (VKA_ENV("DM_VK_BURST_LOG", 0)) { static uint64_t gr0[3], grb0, a0[3], t0[3], k0[2], sr0, sc0, so0, p0, pb0, bg0, bgb0;
       VLOG("VRAM vertex cache bursts per frame: whole-memory GPU-write marks %.2f (not placed %.2f, 4 GiB+ %.2f, list full %.2f); pending-write refusals %.1f (the whole-memory mark %.1f, "
            "own region %.1f, another buffer/region in the slot %.1f); cooldowns started %.2f (pending write %.2f, refreshes %.2f); shared copy refused %.1f (stream's own bytes clean %.1f), "
            "container in cooldown %.1f; pending GPU writes %.1f (%.3f MiB), of 32 MiB or more %.2f (%.1f MiB); DM_VK_VB_GW_REFRESH copies %.1f (%.2f MiB), refused: write in this "
@@ -1203,9 +1203,10 @@ void vka_xb_stats(char *b, size_t n, double frames) {
                     d[0] / frames, d[1] / frames, d[2] / frames, d[3] / frames, d[4] / frames / 1048576.0, d[5] / frames, fpf, tw / frames / 1e6, tp / frames / 1e6, tt / frames / 1e6);
       static uint64_t f0[4]; uint64_t e[4]; for (int k = 0; k < 4; k++) { e[k] = g_mir_full[k] - f0[k]; f0[k] = g_mir_full[k]; }
       static uint64_t df0[2]; const double dfs = (g_mir_defer[0] - df0[0]) / frames, dfb = (g_mir_defer[1] - df0[1]) / frames / 1048576.0; df0[0] = g_mir_defer[0]; df0[1] = g_mir_defer[1];
-      if (any) VLOG("storage-buffer mirror whole copies caused per frame: %.2f ranges past %d, %.2f GPU writes not placed, %.2f invalidations, %.2f CPU write logs lost; "
-                    "over DM_VK_SB_MIRROR_COPY_MB %d: %.2f syncs left %.1f MiB for later",
-                    e[0] / frames, VKA_ENV("DM_VK_SB_MIRROR_P", 8192), e[1] / frames, e[2] / frames, e[3] / frames, VKA_ENV("DM_VK_SB_MIRROR_COPY_MB", 0), dfs, dfb);
+      if (any) VLOG("storage-buffer mirror whole copies caused per frame: %.2f ranges past %d, %.2f GPU writes not placed, %.2f invalidations, %.2f CPU write logs lost",
+                    e[0] / frames, VKA_ENV("DM_VK_SB_MIRROR_P", 8192), e[1] / frames, e[2] / frames, e[3] / frames);
+      if (any && VKA_ENV("DM_VK_BURST_LOG", 0) && VKA_ENV("DM_VK_SB_MIRROR_COPY_MB", 0)) VLOG("storage-buffer mirror per frame: over DM_VK_SB_MIRROR_COPY_MB %d: %.2f syncs left %.1f MiB for later",
+                    VKA_ENV("DM_VK_SB_MIRROR_COPY_MB", 0), dfs, dfb);
       static uint64_t b0[6]; uint64_t c[6]; for (int k = 0; k < 6; k++) { c[k] = g_mb_st[k] - b0[k]; b0[k] = g_mb_st[k]; }
       if (any && VKA_ENV("DM_VK_SB_MIRROR_BOUND", 0))
           VLOG("storage-buffer mirror pages per frame (DM_VK_SB_MIRROR_BOUND): %.2f MiB bound by draws, %.2f MiB copied, %.2f MiB of the copied also bound; bindings %.1f marked, %.1f of no known size, %.1f over 16 MiB",
@@ -1699,7 +1700,7 @@ static uint64_t sb_reach(int st, const vka_shader *sh, const vka_res *r, uint64_
     if (st != 5 || !VKA_ENV("DM_VK_SB_WEXT", 1)) return range;
     const uint32_t block[3] = {sh->e->local[0], sh->e->local[1], sh->e->local[2]};
     const uint64_t x = vka_rc_write_extent(sh, r->binding, block, g_disp.ind ? NULL : g_disp.g);
-    if (range >= (32u << 20)) {   // (the big ones, once per shader and binding: what the extent made of them)
+    if (range >= (32u << 20) && VKA_ENV("DM_VK_BURST_LOG", 0)) {   // (test runs only, DM_VK_BURST_LOG=1: the big ones, once per shader and binding)
         static struct { uint64_t key; uint16_t b; } seen[64]; static int ns; int i = 0;
         while (i < ns && !(seen[i].key == sh->key && seen[i].b == r->binding)) i++;
         if (i == ns && ns < 64) { seen[ns].key = sh->key; seen[ns].b = r->binding; ns++;
