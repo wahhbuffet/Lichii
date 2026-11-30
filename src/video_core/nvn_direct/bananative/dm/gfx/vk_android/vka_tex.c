@@ -418,6 +418,10 @@ static void vl_load(void) {   // caller holds g_vlmu
 static int vl_formats(VkFormat a, uint32_t w, uint32_t h, VkFormat *out, int max) {   // caller holds g_vlmu
     if (!VKA_ENV("DM_VK_VIEW_LEARN", 1)) return 0;
     vl_load(); int n = 0;
+    // Lichii: an RGBA8 integer image takes its RGBA8 and sRGB views from the start, at any size: Duskbloods writes its exposure and grading data as RGBA8UI and
+    // samples it through them, and an image made before the pair was learned (its 1x1 to 256x256 ones, at boot) kept a separate image for the reads, its data
+    // never seen, the whole first run on a new cache (grey, ungraded)
+    if (a == VK_FORMAT_R8G8B8A8_UINT && max >= 2) { out[n++] = VK_FORMAT_R8G8B8A8_UNORM; out[n++] = VK_FORMAT_R8G8B8A8_SRGB; }
     for (int i = 0; i < g_nvl && n < max; i++) if (g_vl[i].a == a && g_vl[i].w == w && g_vl[i].h == h) { int dup = 0; for (int k = 0; k < n; k++) dup |= out[k] == g_vl[i].b; if (!dup) out[n++] = g_vl[i].b; }   // (vl_learn and vl_load keep at most VL_PER_IMAGE a format and size)
     return n;
 }
