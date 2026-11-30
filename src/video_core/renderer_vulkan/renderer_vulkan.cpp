@@ -1199,6 +1199,9 @@ VideoCore::DlssStatus RendererVulkan::GetDlssStatus() const {
 
 std::optional<double> RendererVulkan::GetGpuBusyMs() const {
     auto host = scheduler.GpuBusyMs();
+#ifndef LICHII_NVN_DIRECT
+    return host;
+#else
     if (!device.IsNvnDirect()) {
         return host;
     }
@@ -1208,6 +1211,7 @@ std::optional<double> RendererVulkan::GetGpuBusyMs() const {
         return host;
     }
     return replay + host.value_or(0.0);
+#endif
 }
 
 } // namespace Vulkan
