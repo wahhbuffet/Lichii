@@ -953,6 +953,19 @@ void Install(Core::System& system, Kernel::KProcess& process) {
     }
     LOG_INFO(Core, "Renderer request: NVN direct renderer ({})", Describe(g_choice));
     State& state = *state_owner;
+    // The Duskbloods: one Vulkan queue for every NVN queue (DM_VK_QUEUES=1) unless the variable is
+    // set. With several, parts on the other queues read the VRAM vertex cache's new copies (made in
+    // upload batches on the host queue) before they were filled: cloth flickered and scenery went
+    // black for a frame (2026-11-30). Other games keep every queue (Mario Kart World's queues wait
+    // for each other's events).
+    if (state.program_id == 0x0400D1D02399A000ULL && std::getenv("DM_VK_QUEUES") == nullptr) {
+#ifdef _WIN32
+        _putenv_s("DM_VK_QUEUES", "1");
+#else
+        setenv("DM_VK_QUEUES", "1", 0);
+#endif
+        LOG_INFO(Core, "NVN direct renderer: one Vulkan queue for The Duskbloods (DM_VK_QUEUES=1)");
+    }
     InstallDirect(state);
     LOG_INFO(Core,
              "NVN hook: {} nvnBootstrapLoader exports (SDK {}), nvnPrivate0 {:#x} ({} bytes), "

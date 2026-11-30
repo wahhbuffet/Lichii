@@ -772,7 +772,7 @@ typedef struct {
     uint64_t msub, mgw, mep;               // validated in this submission at this GPU-write generation and epoch (memo)
     VkDeviceSize off;                      // the copy in the arena (VC_NONE: none)
     uint32_t last, rframe, cool;           // frame last bound, frame of the last refresh, end of a cooldown
-    uint8_t live, kind, why, churn, mok;   // kind: 1 tracked directly, 2 through a virtual pool, 0 untracked (why); mok, why: the memo's answer
+    uint8_t live, kind, why, churn, mok, gpu;   // gpu: a GPU write was seen over it once (DM_VK_VB_NOGPU); kind: 1 tracked directly, 2 through a virtual pool, 0 untracked (why); mok, why: the memo's answer
     uint64_t hash;                         // of the first 256 bytes as the CPU saw them at the copy (vc_watch)
     uint64_t sha, shs; uint32_t shi;       // DM_VK_VB_SHARE: the key of the containing copy this range is served from, and its table index + 1 (0: none; this entry then holds no copy)
 } vc_ent;
@@ -913,9 +913,10 @@ void vka_vc_gpu_done(uint64_t addr, uint64_t n, uint64_t fence) {   // vka_tex.c
     g_vgw_done[g_nvgw_done].a = addr; g_vgw_done[g_nvgw_done].n = n; g_vgw_done[g_nvgw_done].fence = fence; g_nvgw_done++;
 }
 void vka_vc_invalidate(void) { g_vc_ep++; __atomic_store_n(&g_mir_inval, vka_rp_fence(), __ATOMIC_RELAXED); }   // GPU writes the host could not follow (a raw global memory log full or missing): every copy is made again
+static uint64_t g_vc_late_gw, g_vc_late_pages, g_vc_gml_unread;   // Lichii: raw global stores found only after their submission (pages that changed a slot, pages); logs bound unread
 static void vgw_done_flush(void) {
     if (g_vgw_done_lost) { g_vgw_done_lost = 0; g_vc_ep++; }
-    for (int i = 0; i < g_nvgw_done; i++) vgw_range(g_vgw_done[i].a, g_vgw_done[i].n, g_vgw_done[i].fence);
+    for (int i = 0; i < g_nvgw_done; i++) { const uint64_t g = g_vc_gwgen; vgw_range(g_vgw_done[i].a, g_vgw_done[i].n, g_vgw_done[i].fence); g_vc_late_pages++; g_vc_late_gw += g_vc_gwgen != g; }
     g_nvgw_done = 0;
 }
 // GPU writes over e since its copy: 0 none, 1 done (copy it again), 2 one not done (read guest RAM)
@@ -1079,13 +1080,19 @@ static int vc_serve(vc_ent *e, uint32_t f, VkBuffer *b, VkDeviceSize *o, int qui
     }
     if (!e->kind) VC_NO(e->why);
     const int gw = vgw_state(e);
+    // Lichii, flicker bisect (2026-11-30, live, default 0): DM_VK_VB_NOGPU=1 never serves a range from VRAM once a GPU write was seen over it (guest RAM from then on)
+    if (gw) e->gpu = 1;
+    if (e->gpu && VKA_ENV("DM_VK_VB_NOGPU", 0)) { e->gwchk = g_vc_gwgen; e->why = VW_GPU; VC_NO(VW_GPU); }
     if (gw == 2) { vc_churn(e, f); e->why = VW_GPU; VC_NO(VW_GPU); }
     int full = e->off == VC_NONE || e->ep != g_vc_ep || gw == 1; size_t lo = 0, hi = e->size;
     if (full || nvn_dirty_bounds_since(e->span, e->phys, e->size, e->stamp, &lo, &hi)) {
+        if (VKA_ENV("DM_VK_VB_FULL", 0)) { full = 1; lo = 0; hi = e->size; }   // flicker bisect: DM_VK_VB_FULL=1 copies the whole range, never keeps bytes of the old copy
         const int fresh = e->off == VC_NONE;
         if (!fresh && !vc_dyn_ok(f, full ? e->size : hi - lo) && vc_churn(e, f)) { e->why = VW_CHURN; VC_NO(VW_CHURN); }
         int why; if (!vc_copy(e, full, lo, hi, f, &why)) { e->msub = 0; e->why = (uint8_t)why; VC_NO(why); }   // (not memoized: the next bind tries again)
         if (fresh) { g_vc_new++; if (VKA_ENV("DM_VK_VB_SHARE", 0)) vc_ix_add(e); } else if (gw == 1) g_vc_rgpu++; else if (full) g_vc_rep++; else g_vc_rcpu++;
+        // flicker bisect: DM_VK_VB_LATE=1 serves a copy made or refreshed in this submission only from the next one on (guest RAM until then)
+        if (VKA_ENV("DM_VK_VB_LATE", 0)) { e->gwchk = g_vc_gwgen; e->why = VW_BATCH; VC_NO(VW_BATCH); }
     }
     #undef VC_NO
     e->gwchk = g_vc_gwgen; e->mok = 1;
@@ -1108,6 +1115,8 @@ void vka_vc_stats(char *b, size_t n, double frames) {
                                      (unsigned long long)g_vc_wseen, (unsigned long long)g_vc_wbad);
     { static uint64_t d0, db0, g0, im0, sh0; if (k < n) snprintf(b + k, n - k, "; DM_VK_VB_DYN %.2f refreshes a frame (%.3f MiB), DM_VK_VB_BIG %.1f streams of ranges over 64 MiB from VRAM (%.1f index scans saved by the memo); DM_VK_VB_SHARE %.1f streams from a shared (containing) copy", (g_vc_dyn - d0) / frames, (g_vc_dyn_bytes - db0) / frames / 1048576.0, (g_vc_big - g0) / frames, (g_vc_imemo - im0) / frames, (g_vc_shared - sh0) / frames);
       d0 = g_vc_dyn; db0 = g_vc_dyn_bytes; g0 = g_vc_big; im0 = g_vc_imemo; sh0 = g_vc_shared; }
+    { static uint64_t lg0, lp0, gu0; VLOG("VRAM vertex cache per frame: %.2f raw global store pages found after their submission (%.2f changed a tracked range), %.2f store logs bound unread",
+        (g_vc_late_pages - lp0) / frames, (g_vc_late_gw - lg0) / frames, (g_vc_gml_unread - gu0) / frames); lg0 = g_vc_late_gw; lp0 = g_vc_late_pages; gu0 = g_vc_gml_unread; }
     h0 = g_vc_hit; m0 = g_vc_miss; memcpy(w0, g_vc_why, sizeof w0); memcpy(c0, c, sizeof c0); y0[0] = g_vc_bytes_g; y0[1] = g_vc_bytes_v; ev0 = g_vc_evict; fl0 = faults;
 }
 // Lichii, opt-in experiments DM_VK_XP_UB_BAR / DM_VK_XP_SB_BAR (bytes, default 0 = off): a fragment-stage uniform buffer (UB), a read-only storage buffer of the fragment stage or
@@ -1440,7 +1449,11 @@ static void spill_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t ns) {
     #undef MIN
 }
 static int gmem_log(VkDescriptorBufferInfo *bi) {
+    // Lichii, flicker bisect (2026-11-30, live, default 0): the pages a program's raw global stores write are known only once its submission is done (vka_tex.c gml_poll),
+    // so the VRAM vertex cache can serve copies they made stale until then. DM_VK_VB_GML=1: every range reads guest RAM until this submission is done, then is copied again
+    if (VKA_ENV("DM_VK_VB_GML", 0)) { g_vgw_changed = 0; vgw_all(UINT64_MAX); if (g_vgw_changed) g_vc_gwgen++; }
     if (vka_tex_gml_take(bi)) return 1;   // read when the submission is done: the textures over the pages its stores wrote are uploaded again
+    g_vc_gml_unread++;
     size_t n = ((size_t)1 + (1u << DMSH_GMEM_LOG_LOG2)) * 4;
     vka_span s; if (!vka_scratch(n, V.sb_align, &s)) return 0;
     memset(s.ptr, 0, n);
